@@ -45,14 +45,15 @@ from guardrails import (
     MENSAGEM_ALERTA_DADOS_SENSIVEIS,
     MENSAGEM_RECUSA_ESCOPO,
     auditar_resposta_ia,
-    detectar_pedido_programacao_ou_resposta_pronta,
+    ano_fora_do_fundamental_i,
+    limite_pedagogico,
     eh_pedido_explicitamente_fora_escopo,
     sanitizar_dados_sensiveis,
     validar_escopo_pedagogico,
 )
 from config import get_settings
 from llm_client import gerar_resposta_async
-from memoria.queries import buscar_documentos_referencia
+from memoria.queries import buscar_documentos_referencia, montar_bloco_documentos_referencia as _montar_bloco_documentos_referencia
 from memoria.student_vectors import (
     buscar_contexto_vetorial_aluno,
     indexar_contexto_aluno_pgvector,
@@ -96,12 +97,39 @@ _TERMOS_PEDIDO_ATIVIDADE = (
     "elaborar uma atividade",
     "atividade adaptada",
     "adaptar uma atividade",
+    "uma atividade",
+    "preciso de uma atividade",
+    "me ajude com uma atividade",
 )
 
 
 def _detectar_pedido_atividade_conversa(texto: str) -> bool:
     t = (texto or "").strip().lower()
     return any(termo in t for termo in _TERMOS_PEDIDO_ATIVIDADE)
+
+
+_RADICAIS_EDICAO = (
+    "troc",
+    "alter",
+    "mud",
+    "modific",
+    "atualiz",
+    "edit",
+    "ajust",
+    "inclu",
+    "remov",
+    "substitu",
+    "refa",
+    "revis",
+    "adicione",
+    "coloque",
+)
+_RE_VERBO_EDICAO = re.compile(r"\b(?:" + "|".join(_RADICAIS_EDICAO) + r")")
+
+
+def _tem_verbo_edicao(texto: str) -> bool:
+    """Detecta verbos de edição no início da palavra (evita 'tarefa' -> 'refa')."""
+    return bool(_RE_VERBO_EDICAO.search((texto or "").lower()))
 
 
 _TERMOS_REVISAO_PEI = (
@@ -122,6 +150,71 @@ _TERMOS_REVISAO_PEI = (
     "ajustar no pei",
     "novo pei",
 )
+
+# Campos/seções do PEI que podem ser citados sem a palavra "PEI".
+_TERMOS_CAMPO_PEI = (
+    "instrumento de acompanhamento",
+    "instrumentos de acompanhamento",
+    "instrumento avaliativo",
+    "instrumentos avaliativos",
+    "estratégia de apoio",
+    "estrategia de apoio",
+    "estratégias de apoio",
+    "estrategias de apoio",
+    "estratégia de acessibilidade",
+    "estrategia de acessibilidade",
+    "objetivo de aprendizagem",
+    "objetivos de aprendizagem",
+    "critério de avaliação",
+    "criterio de avaliacao",
+    "critérios de avaliação",
+    "criterios de avaliacao",
+    "conteúdo curricular",
+    "conteudo curricular",
+    "conteúdos curriculares",
+    "conteudos curriculares",
+    "adaptação curricular",
+    "adaptacao curricular",
+    "recurso de acessibilidade",
+    "recursos de acessibilidade",
+    "metodologia",
+)
+
+_RE_OPCAO_FINAL = re.compile(
+    r"(?:^|\b)(?:op[cç][aã]o|alternativa|item|n[º°])?\s*(\d{1,2})\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _eh_selecao_de_opcao(texto: str) -> bool:
+    """Detecta escolhas curtas de uma opção já apresentada (ex.: 'a 2', 'opção 2')."""
+    t = (texto or "").strip().lower()
+    if not t or len(t) > 80:
+        return False
+    if not _RE_OPCAO_FINAL.search(t):
+        return False
+    if re.fullmatch(r"\s*(?:op[cç][aã]o\s*)?n?[º°.]?\s*\d{1,2}\s*[.!]?\s*", t):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:quero|prefiro|escolho|escolha|pode ser|vou de|fica|ficar|usar|use|"
+            r"aplicar|aplique|mudar|trocar|alterar|ajustar|para|n[úu]mero|op[cç][aã]o|"
+            r"alternativa|item)\b",
+            t,
+        )
+    )
+
+
+_RE_SAUDACAO_INICIAL = re.compile(
+    r"^\s*(?:ol[áa]|oi|bom dia|boa tarde|boa noite)\b[\s,!.]*"
+    r"(?:professor(?:\(a\)|a)?\b)?[\s,!.]*",
+    re.IGNORECASE,
+)
+
+
+def _remover_saudacao_inicial(texto: str) -> str:
+    """Remove 'Olá, professor!' do início quando a conversa já está em andamento."""
+    return _RE_SAUDACAO_INICIAL.sub("", texto or "", count=1).lstrip()
 
 
 def _detectar_pedido_preencher_pei_sozinha(texto: str) -> bool:
@@ -149,9 +242,10 @@ def _detectar_pedido_revisao_pei(texto: str) -> bool:
     t = (texto or "").strip().lower()
     if any(termo in t for termo in _TERMOS_REVISAO_PEI):
         return True
-    radicais_edicao = ("troc", "alter", "mud", "modific", "atualiz", "edit", "ajust", "inclu", "remov", "substitu", "refa", "revis")
-    tem_verbo_edicao = any(r in t for r in radicais_edicao)
+    tem_verbo_edicao = _tem_verbo_edicao(t)
     if "pei" in t and tem_verbo_edicao:
+        return True
+    if tem_verbo_edicao and any(termo in t for termo in _TERMOS_CAMPO_PEI):
         return True
     if tem_verbo_edicao and (
         re.search(r"\b(?:resposta|pergunta|parte|item|quest[aã]o|a|o|n[º°]?)\s*\d+\b", t)
@@ -172,14 +266,124 @@ def _eh_comando_documento_pei(texto: str) -> bool:
     return False
 
 
+def _eh_cancelamento_revisao_pei(texto: str) -> bool:
+    """Detecta recusa de alterar o PEI sem exigir uma frase exata."""
+    t = (texto or "").strip().lower().strip(".!?,; ")
+    if t in {"não", "nao", "n", "cancelar", "cancela", "não quero", "nao quero", "deixa", "desistir"}:
+        return True
+    if t.startswith(("não,", "nao,", "cancelar", "cancela", "desistir")):
+        return True
+    return any(
+        trecho in t
+        for trecho in (
+            "não quero",
+            "nao quero",
+            "não pretendo",
+            "nao pretendo",
+            "não desejo",
+            "nao desejo",
+            "deixa como está",
+            "deixa como esta",
+            "manter como está",
+            "manter como esta",
+            "sem alteração",
+            "sem alteracao",
+            "mantém o pei",
+            "mantem o pei",
+        )
+    )
+
+
+def _parece_ajuste_proposta_pei(texto: str) -> bool:
+    """Só considera ajuste quando há verbo de edição e um alvo da proposta do PEI."""
+    t = (texto or "").strip().lower()
+    if _eh_selecao_de_opcao(t):
+        return True
+    if not _tem_verbo_edicao(t):
+        return False
+    alvos = (
+        "proposta", "seção", "secao", "resposta", "parte", "item", "questão",
+        "questao", "objetivo", "critério", "criterio", "estratégia", "estrategia",
+        "texto", "redação", "redacao", "recurso", "checklist", "diário", "diario",
+        "pei", "bimestre", "componente", "instrumento", "acompanhamento",
+        "metodologia", "avaliação", "avaliacao",
+    )
+    return any(alvo in t for alvo in alvos) or bool(
+        re.search(r"\b(?:n[º°]?|numero|número)\s*\d+\b", t)
+    )
+
+
+_ALVOS_REVISAO_CONCRETA = (
+    "seção", "secao", "resposta", "pergunta", "item", "questão", "questao",
+    "objetivo", "estratégia", "estrategia", "recurso", "avaliação", "avaliacao",
+    "conteúdo", "conteudo", "habilidade", "bimestre", "texto", "redação", "redacao",
+    "critério", "criterio", "checklist", "instrumento", "metodologia",
+    "atividade", "exercício", "exercicio", "apoio visual", "pausa", "tempo",
+    "instrução", "instrucao", "leitura", "escrita", "cópia", "copia", "prova",
+    "material", "concreto", "tablet", "computador",
+    "matemática", "matematica", "português", "portugues", "ciências", "ciencias",
+    "história", "historia", "geografia", "arte", "educação física", "educacao fisica",
+    "inglês", "ingles",
+)
+
+
+def _pedido_revisao_especifica(texto: str) -> bool:
+    """Diferencia um pedido concreto de mudança de uma pergunta genérica sobre o PEI."""
+    t = (texto or "").strip().lower()
+    if not t:
+        return False
+    if _eh_selecao_de_opcao(t):
+        return True
+    if re.search(r"\b(?:seção|secao|resposta|pergunta|item|quest[aã]o)\s*\d+", t):
+        return True
+    if re.search(r"\bde\s+.+?\s+para\s+.+", t):
+        return True
+    return any(alvo in t for alvo in _ALVOS_REVISAO_CONCRETA)
+
+
+def _resolver_componente_revisao(
+    *,
+    tags: list[str],
+    mensagem: str,
+    texto_busca: str,
+    componente_pei: str = "",
+    componente_pendente: str = "",
+) -> str:
+    """Define o componente do PEI sem inventar disciplinas que o professor não leciona."""
+    if componente_pendente:
+        return componente_pendente
+
+    tags_validas = [str(t).strip() for t in tags if str(t).strip()]
+    msg_lower = (mensagem or "").lower()
+    for tag in tags_validas:
+        if tag.lower() in msg_lower:
+            return tag
+
+    busca_lower = (texto_busca or "").lower()
+    for tag in tags_validas:
+        if tag.lower() in busca_lower:
+            return tag
+
+    if componente_pei:
+        return componente_pei
+
+    if tags_validas:
+        return tags_validas[0]
+
+    return "Componente não informado"
+
+
 def _classificar_confirmacao_revisao_pei(texto: str) -> str:
     t = (texto or "").strip().lower().strip(".!?,; ")
     if _eh_comando_documento_pei(t):
         return "gerar_documento"
-    negativos = {"não", "nao", "n", "cancelar", "cancela", "não quero", "nao quero", "deixa", "desistir"}
-    if t in negativos or t.startswith(("não,", "nao,", "cancelar")):
+    if _eh_cancelamento_revisao_pei(t):
         return "cancelado"
-    return "ajuste"
+    if _detectar_pedido_atividade_conversa(t):
+        return "sair"
+    if _parece_ajuste_proposta_pei(t):
+        return "ajuste"
+    return "sair"
 
 
 def _exigir_pei_valido_aluno(
@@ -278,7 +482,31 @@ async def _executar_pos_processamento_chat_bg(
 
     if deve_atualizar_memoria:
         try:
-            from api.routes.dashboard_aluno import gerar_contexto_sintetizado_aluno
+            from api.routes.dashboard_aluno import (
+                aplicar_feedback_meta_concluida,
+                gerar_contexto_sintetizado_aluno,
+            )
+
+            metas_ajustadas, meta_marcada = aplicar_feedback_meta_concluida(
+                getattr(aluno, "metas_bimestre", None),
+                msg_segura,
+                historico_conversa,
+            )
+            if meta_marcada:
+                try:
+                    from db_client import atualizar_descricao_aluno
+
+                    await atualizar_descricao_aluno(
+                        id_aluno=id_aluno,
+                        metas_bimestre=metas_ajustadas,
+                        token=token_jwt,
+                    )
+                except Exception:
+                    pass
+                try:
+                    aluno.metas_bimestre = metas_ajustadas
+                except Exception:
+                    pass
 
             trecho_para_sintese = (
                 f"{historico_conversa}Professor: {msg_segura}\nAssistente: {resposta_ia[:600]}"
@@ -319,6 +547,9 @@ async def post_chat(
     chave_pendente = (id_prof_token, id_aluno, conversa_id)
 
     msg_bruta = (payload.mensagem or "").strip()
+    _, dados_sensiveis = sanitizar_dados_sensiveis(msg_bruta)
+    if dados_sensiveis or sanitizar_dados_sensiveis(payload.instrucoes_ia or "")[1]:
+        return ChatResponse(resposta=MENSAGEM_ALERTA_DADOS_SENSIVEIS, conversa_id=conversa_id, descartar_entrada=True)
     eh_fluxo_revisao_pei = bool(
         not payload.anexos
         and not payload.gerar_arquivo_atividade
@@ -330,13 +561,19 @@ async def post_chat(
         )
     )
     disciplinas_turma_aluno: Optional[list[str]] = None
-    if getattr(aluno, "id_turma", None) and not eh_fluxo_revisao_pei:
+    serie_ano_aluno: Optional[str] = None
+    turma_chat = None
+    if getattr(aluno, "id_turma", None):
         try:
             turma_chat = await obter_turma(aluno.id_turma, token=token_jwt)
-            if getattr(turma_chat, "disciplinas", None):
+            serie_ano_aluno = (getattr(turma_chat, "serie_ano", None) or "").strip() or None
+            if not eh_fluxo_revisao_pei and getattr(turma_chat, "disciplinas", None):
                 disciplinas_turma_aluno = list(turma_chat.disciplinas)
         except Exception:
             pass
+
+    if ano_fora_do_fundamental_i(serie_ano_aluno or getattr(turma_chat, "nome_turma", "")):
+        return ChatResponse(resposta="O planejamento desta plataforma atende turmas do 1º ao 5º ano.", conversa_id=conversa_id)
 
     _exigir_pei_valido_aluno(
         aluno,
@@ -358,7 +595,9 @@ async def post_chat(
                 mime_type=anexo.type or "",
             )
             if texto_extraido:
-                texto_limpo, _ = sanitizar_dados_sensiveis(texto_extraido)
+                texto_limpo, dados_anexo = sanitizar_dados_sensiveis(texto_extraido)
+                if dados_anexo:
+                    return ChatResponse(resposta=MENSAGEM_ALERTA_DADOS_SENSIVEIS, conversa_id=conversa_id, descartar_entrada=True)
                 textos_anexos.append(f"[Arquivo: {anexo.name}]\n{texto_limpo[:4000]}")
         else:
             textos_anexos.append(f"[Arquivo anexado pelo professor: {anexo.name}]")
@@ -370,7 +609,14 @@ async def post_chat(
     pedido_pendente = _PEDIDOS_ATIVIDADE_PENDENTES.get(chave_pendente)
     revisao_pei_pendente = _PEDIDOS_REVISAO_PEI_PENDENTES.get(chave_pendente)
     texto_para_validacao = mensagem_base
-    if textos_anexos or pedido_pendente or revisao_pei_pendente or payload.template_id or payload.modo_adaptacao:
+    if (
+        textos_anexos
+        or pedido_pendente
+        or revisao_pei_pendente
+        or payload.template_id
+        or payload.modo_adaptacao
+        or eh_fluxo_revisao_pei
+    ):
         texto_para_validacao = f"{mensagem_base} (adaptação de atividade pedagógica e PEI para o aluno)"
 
     from guardrails import detectar_prompt_injection
@@ -380,17 +626,18 @@ async def post_chat(
             resposta="Por favor, digite sua pergunta pedagógica ou solicitação de adaptação.",
             conversa_id=conversa_id,
         )
-    eh_injection, alerta_injection = detectar_prompt_injection(mensagem_base)
+    material = "\n".join([mensagem_base, payload.instrucoes_ia or "", *textos_anexos])
+    eh_injection, alerta_injection = detectar_prompt_injection(material)
     if eh_injection:
         return ChatResponse(resposta=alerta_injection, conversa_id=conversa_id)
 
-    eh_proibido, alerta_proibido = detectar_pedido_programacao_ou_resposta_pronta(mensagem_base)
-    if eh_proibido:
+    alerta_proibido = limite_pedagogico(material)
+    if alerta_proibido:
         return ChatResponse(resposta=alerta_proibido, conversa_id=conversa_id)
 
     msg_segura, dados_sensiveis_encontrados = sanitizar_dados_sensiveis(mensagem_base)
     if dados_sensiveis_encontrados:
-        return ChatResponse(resposta=MENSAGEM_ALERTA_DADOS_SENSIVEIS, conversa_id=conversa_id)
+        return ChatResponse(resposta=MENSAGEM_ALERTA_DADOS_SENSIVEIS, conversa_id=conversa_id, descartar_entrada=True)
 
     if _detectar_pedido_preencher_pei_sozinha(msg_segura):
         resp_autonomia = (
@@ -415,15 +662,24 @@ async def post_chat(
         return []
 
     async def _carregar_docs():
-        if payload.historico or cid:
-            return []
-        return await asyncio.to_thread(buscar_documentos_referencia, query=msg_segura, n_results=2)
+        # Documentos de referência são úteis em qualquer turno, não só no
+        # primeiro: o professor frequentemente continua a conversa pedindo
+        # fundamentação para a estratégia que está sendo construída.
+        return await asyncio.to_thread(
+            buscar_documentos_referencia, query=query_vetorial, n_results=4
+        )
+
+    # A série/ano da turma entra na consulta ao pgvector para que a recuperação
+    # priorize conteúdos e vivências adequados ao nível escolar do estudante.
+    query_vetorial = msg_segura
+    if serie_ano_aluno:
+        query_vetorial = f"{serie_ano_aluno} {msg_segura}"
 
     try:
         mensagens_anteriores, busca_vetorial, fontes_docs = await asyncio.gather(
             _carregar_historico(),
             buscar_contexto_vetorial_aluno(
-                id_aluno=id_aluno, query=msg_segura, top_k=6, token=token_jwt
+                id_aluno=id_aluno, query=query_vetorial, top_k=6, token=token_jwt
             ),
             _carregar_docs(),
         )
@@ -491,6 +747,9 @@ async def post_chat(
         for m in mensagens_anteriores[-6:]:
             remetente = "Professor" if m.get("role") == "user" else "Assistente"
             conteudo, _ = sanitizar_dados_sensiveis(m.get("conteudo", ""))
+            # Uma entrada recusada no histórico não pode bloquear o próximo turno.
+            if limite_pedagogico(conteudo) or detectar_prompt_injection(conteudo)[0]:
+                continue
             if remetente == "Assistente" and len(conteudo) > 400:
                 conteudo = conteudo[:400] + "..."
             linhas_historico.append(f"{remetente}: {conteudo}")
@@ -508,6 +767,9 @@ async def post_chat(
             for t in trechos_vetoriais
         ]
         blocos_contexto_aluno.append("TRECHOS RECUPERADOS DO BANCO VETORIAL (pgvector) DO ALUNO:\n" + "\n".join(linhas_vec))
+    bloco_documentos = _montar_bloco_documentos_referencia(fontes_docs)
+    if bloco_documentos:
+        blocos_contexto_aluno.append(bloco_documentos)
     if perfil_contexto:
         perfil_contexto, _ = sanitizar_dados_sensiveis(perfil_contexto)
         blocos_contexto_aluno.append(f"PERFIL CONSOLIDADO DO ALUNO:\n{perfil_contexto}")
@@ -533,6 +795,9 @@ async def post_chat(
     # Fluxo 1: Confirmação ou ajuste de revisão de PEI pendente
     if isinstance(revisao_pei_pendente, dict) and not anexos_recebidos:
         decisao = _classificar_confirmacao_revisao_pei(msg_segura)
+        if decisao == "sair":
+            # Pedido de atividade ou conversa comum: sai do fluxo de revisão do PEI.
+            _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
         if decisao == "cancelado":
             _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
             resp_cancel = "Tudo bem! Mantive o PEI atual sem alterações. Se quiser ajustar outro ponto depois, é só me avisar."
@@ -550,6 +815,7 @@ async def post_chat(
         if decisao == "gerar_documento":
             from api.routes.dashboard_aluno import gerar_contexto_sintetizado_aluno
             from api.routes.pei import (
+                _buscar_habilidades_curriculares,
                 PERGUNTAS_GERAIS_MODELO,
                 formatar_texto_pei_completo,
                 gerar_respostas_gerais_pei,
@@ -558,7 +824,9 @@ async def post_chat(
             from schemas import PeiRespostaItem
 
             _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
-            componente_rev = revisao_pei_pendente.get("componente") or "Língua Portuguesa"
+            componente_rev = (
+                revisao_pei_pendente.get("componente") or "Componente não informado"
+            )
             ano_rev = revisao_pei_pendente.get("ano_escolar") or "Ensino Fundamental"
             bimestre_rev = int(revisao_pei_pendente.get("bimestre") or 1)
             solicitacao_rev = revisao_pei_pendente.get("solicitacao") or ""
@@ -566,9 +834,7 @@ async def post_chat(
             pei_anterior_rev = revisao_pei_pendente.get("pei_anterior") or ""
 
             fontes_pei = await asyncio.to_thread(
-                buscar_documentos_referencia,
-                query=f"Currículo Paulista {componente_rev} {ano_rev} PEI adaptações curriculares DUA",
-                n_results=2,
+                _buscar_habilidades_curriculares, componente_rev, ano_rev, solicitacao_rev,
             )
             textos_rag_pei = "\n\n".join(f"[{f['titulo']}]: {f['texto']}" for f in fontes_pei)
             respostas_sub = [
@@ -669,61 +935,122 @@ async def post_chat(
             )
 
     # Fluxo 2: Pedido para alterar/trocar algo no PEI (ou ajuste da proposta pendente / modo_revisao_pei)
-    if not anexos_recebidos and not _eh_comando_documento_pei(msg_segura) and (
-        _detectar_pedido_revisao_pei(msg_segura)
-        or (payload.modo_revisao_pei and not _detectar_pedido_atividade_conversa(msg_segura))
-        or (isinstance(revisao_pei_pendente, dict) and _classificar_confirmacao_revisao_pei(msg_segura) == "ajuste")
+    if (
+        not anexos_recebidos
+        and not _eh_comando_documento_pei(msg_segura)
+        and not _eh_cancelamento_revisao_pei(msg_segura)
+        and (
+            _detectar_pedido_revisao_pei(msg_segura)
+            or (
+                payload.modo_revisao_pei
+                and _parece_ajuste_proposta_pei(msg_segura)
+                # Escolha de opção de uma atividade pendente pertence ao fluxo de atividade.
+                and not (pedido_pendente and _eh_selecao_de_opcao(msg_segura))
+            )
+            or (
+                isinstance(revisao_pei_pendente, dict)
+                and _classificar_confirmacao_revisao_pei(msg_segura) == "ajuste"
+            )
+        )
     ):
+        if not _pedido_revisao_especifica(msg_segura):
+            resp_clar = (
+                "Claro! Eu posso ajustar o PEI. Me diga o que você quer mudar "
+                "(por exemplo: conteúdo/habilidade, estratégia, avaliação, recurso ou uma seção específica) "
+                "e eu preparo a proposta antes de gerar o documento."
+            )
+            if not payload.persistido_pelo_gateway:
+                try:
+                    await registrar_turno_conversa_db(
+                        id_aluno=id_aluno, conversa_id=conversa_id,
+                        mensagem_usuario=msg_segura, resposta_ia=resp_clar,
+                        titulo="Revisão de PEI", token=token_jwt,
+                    )
+                except Exception:
+                    pass
+            return ChatResponse(resposta=resp_clar, conversa_id=conversa_id)
+
         pei_anterior_txt = ""
+        componente_pei = ""
+        componente_pendente = ""
         if isinstance(revisao_pei_pendente, dict):
             pei_anterior_txt = revisao_pei_pendente.get("pei_anterior") or ""
+            componente_pendente = str(revisao_pei_pendente.get("componente") or "")
         else:
             try:
                 peis_lista = await listar_peis_aluno_db(id_aluno, token=token_jwt)
                 if peis_lista:
                     det = await obter_pei_detalhe_db(id_aluno, peis_lista[0]["pei_id"], token=token_jwt)
                     pei_anterior_txt = str(det.get("documento_gerado") or "")
+                    componente_pei = str(det.get("componente_curricular") or "")
             except Exception:
                 pei_anterior_txt = ""
 
-        ano_turma = "Ensino Fundamental"
-        if aluno.id_turma:
-            try:
-                turma_obj = await obter_turma(aluno.id_turma, token=token_jwt)
-                ano_turma = turma_obj.serie_ano or turma_obj.nome_turma or ano_turma
-            except Exception:
-                pass
+        ano_turma = serie_ano_aluno or getattr(turma_chat, "nome_turma", None) or "Ensino Fundamental"
 
-        componente_rev = ""
-        for tag_prof in (usuario_autenticado.get("tags") or []):
-            if str(tag_prof).lower() in msg_segura.lower():
-                componente_rev = str(tag_prof)
-                break
-        if not componente_rev:
-            texto_busca_comp = f"{historico_conversa}\n{pei_anterior_txt[:1000]}".lower()
-            for tag_prof in (usuario_autenticado.get("tags") or []):
-                if str(tag_prof).lower() in texto_busca_comp:
-                    componente_rev = str(tag_prof)
-                    break
-        if not componente_rev:
-            componente_rev = "Língua Portuguesa"
+        componente_rev = _resolver_componente_revisao(
+            tags=list(usuario_autenticado.get("tags") or []),
+            mensagem=msg_segura,
+            texto_busca=f"{historico_conversa}\n{pei_anterior_txt[:1000]}",
+            componente_pei=componente_pei,
+            componente_pendente=componente_pendente,
+        )
+
+        pedido_opcoes = any(
+            termo in msg_segura.lower()
+            for termo in ("opç", "opc", "alternativa", "sugest", "possibilidade")
+        )
+        proposta_pendente_txt = (
+            str(revisao_pei_pendente.get("proposta") or "")
+            if isinstance(revisao_pei_pendente, dict)
+            else ""
+        )
+        bloco_opcoes_pendentes = ""
+        if proposta_pendente_txt:
+            bloco_opcoes_pendentes = (
+                "Proposta/opções apresentadas anteriormente ao professor:\n"
+                f"{proposta_pendente_txt[:2500]}\n\n"
+                "Se a solicitação atual for uma escolha (ex.: 'opção 2', 'a 2'), "
+                "aplique exatamente a alternativa escolhida da proposta anterior, "
+                "sem pedir esclarecimento e sem trocar o componente curricular.\n\n"
+            )
+
+        if pedido_opcoes and not proposta_pendente_txt:
+            instrucao_formato = (
+                "O professor pediu opções/alternativas para este campo do PEI. "
+                "Apresente de 4 a 6 alternativas numeradas, com uma explicação curta de cada uma, "
+                "sem alterar o PEI ainda. Ao final, peça que ele responda com o número escolhido."
+            )
+        else:
+            instrucao_formato = (
+                "Apresente de forma clara e objetiva (sem tabelas Markdown, usando tópicos simples):\n"
+                "1. O que será alterado no PEI.\n"
+                "2. A nova proposta de redação/estratégia para essa parte do PEI.\n"
+                "Ao final, oriente o professor a digitar \"documento\" quando quiser gerar o novo PEI em .docx, ou enviar mais ajustes."
+            )
 
         prompt_revisao = (
             f"O professor deseja alterar o PEI de {nome_aluno_limpo} ({aluno.neurodiv_aluno}, {ano_turma}) — Componente: {componente_rev}.\n"
+            f"O componente curricular do PEI é '{componente_rev}'. NÃO proponha mudar de componente e NÃO invente alterações que o professor não pediu. "
+            f"Se a solicitação não indicar o que deve ser mudado, peça esclarecimento em vez de propor alterações.\n"
+            f"{instrucao_continuidade}\n\n"
+            f"{historico_conversa}"
             f"Perfil/Memória atual do aluno:\n{perfil_contexto[:1500]}\n\n"
             f"PEI atual (trecho):\n{pei_anterior_txt[:2000] or 'Não disponível'}\n\n"
+            f"{bloco_opcoes_pendentes}"
             f"Solicitação do professor: {msg_segura}\n\n"
-            "Apresente de forma clara e objetiva (sem tabelas Markdown, usando tópicos simples):\n"
-            "1. O que será alterado no PEI.\n"
-            "2. A nova proposta de redação/estratégia para essa parte do PEI.\n"
-            "Ao final, oriente o professor a digitar \"documento\" quando quiser gerar o novo PEI em .docx, ou enviar mais ajustes."
+            f"{instrucao_formato}"
         )
         proposta_ia = await gerar_resposta_async(
-            prompt=prompt_revisao,
+            prompt=prompt_revisao.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt_revisao,
             fontes_referencia=[],
             aplicar_guardrails=False,
         )
-        if "documento" not in proposta_ia.lower():
+        if auditar_resposta_ia(proposta_ia) != proposta_ia:
+            return ChatResponse(resposta=auditar_resposta_ia(proposta_ia), conversa_id=conversa_id)
+        if eh_conversa_em_andamento:
+            proposta_ia = _remover_saudacao_inicial(proposta_ia)
+        if not pedido_opcoes and "documento" not in proposta_ia.lower():
             proposta_ia = (
                 f"{proposta_ia}\n\n"
                 "Se quiser ajustar mais alguma coisa antes, é só me dizer. "
@@ -751,6 +1078,26 @@ async def post_chat(
             except Exception:
                 pass
         return ChatResponse(resposta=proposta_ia, conversa_id=conversa_id)
+
+    # Recusa explícita sem proposta pendente em memória (ex.: modo_revisao_pei do frontend).
+    if (
+        not anexos_recebidos
+        and not _eh_comando_documento_pei(msg_segura)
+        and _eh_cancelamento_revisao_pei(msg_segura)
+        and payload.modo_revisao_pei
+    ):
+        _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
+        resp_cancel = "Tudo bem! Mantive o PEI atual sem alterações. Se quiser ajustar outro ponto depois, é só me avisar."
+        if not payload.persistido_pelo_gateway:
+            try:
+                await registrar_turno_conversa_db(
+                    id_aluno=id_aluno, conversa_id=conversa_id,
+                    mensagem_usuario=msg_segura, resposta_ia=resp_cancel,
+                    titulo="Revisão de PEI", token=token_jwt,
+                )
+            except Exception:
+                pass
+        return ChatResponse(resposta=resp_cancel, conversa_id=conversa_id)
 
     opcoes_pendentes_ids = (
         [o["id"] for o in pedido_pendente.get("opcoes", [])]
@@ -858,8 +1205,8 @@ async def post_chat(
 
     prompt = (
         f"Você é o assistente pedagógico parceiro da MetamorphIA, conversando amigavelmente com o professor sobre o estudante:\n"
-        f"- Nome: {nome_aluno_limpo}\n"
         f"- Idade: {aluno.idade_aluno or 'Não informada'}\n"
+        f"- Série/Ano Escolar: {serie_ano_aluno or 'Não informada'}\n"
         f"- Diagnóstico / Condição: {aluno.neurodiv_aluno}\n"
         f"- Hiperfocos e Observações Iniciais: {desc_aluno_limpa or 'Consulte o Perfil Consolidado'}\n\n"
         f"{bloco_instrucoes_prof}"
@@ -878,7 +1225,8 @@ async def post_chat(
         f"9. Memória e PEI do Aluno: Sempre consulte e respeite o Perfil Consolidado (PEI + aprendizados de conversas anteriores) fornecido no contexto.\n"
         f"10. Veracidade de Recursos: JAMAIS invente títulos fictícios de vídeos do YouTube, livros, canais, autores ou links inexistentes; ao recomendar vídeos ou materiais, indique apenas o formato, a proposta pedagógica e termos de busca.\n"
         f"11. Escopo Estrito de Educação Inclusiva: Atue exclusivamente no apoio pedagógico inclusivo ao professor (adaptação de atividades, DUA e PEI). NUNCA faça trabalhos escolares, tarefas de casa ou correções gramaticais/ortográficas avulsas; se o pedido fugir desse escopo, recuse gentilmente e redirecione.\n"
-        f"12. Apenas Ideias de Adaptação: Nunca gere ou entregue atividades completas prontas para impressão/download; ao receber um arquivo ou pedido de adaptação, leia o conteúdo e apresente apenas ideias, recomendações e estratégias práticas de adaptação."
+        f"12. Apenas Ideias de Adaptação: Nunca gere ou entregue atividades completas prontas para impressão/download; ao receber um arquivo ou pedido de adaptação, leia o conteúdo e apresente apenas ideias, recomendações e estratégias práticas de adaptação.\n"
+        f"13. Adequação à Série: Use a Série/Ano Escolar informada para calibrar vocabulário, exemplos e nível de complexidade. Se o pedido do professor estiver muito acima do currículo da série (ex.: cálculo de integral/derivada para uma criança do 3º ano), não apenas execute: explique com acolhimento que o tema está acima do nível, proponha uma versão adaptada à série e, se fizer sentido, relacione com os conteúdos que o estudante já domina."
     )
 
     pediu_documento_pei = _eh_comando_documento_pei(msg_segura)
@@ -934,10 +1282,9 @@ async def post_chat(
                 docx_pei_bytes = None
 
         if not docx_pei_bytes:
-            resumo_mem = perfil_contexto or f"Planejamento curricular adaptado para {nome_aluno_limpo} ({aluno.neurodiv_aluno})."
-            docx_pei_bytes = montar_docx_pei(
-                nome_aluno=nome_aluno_limpo,
-                respostas_gerais={1: resumo_mem, 2: resumo_mem, 3: resumo_mem, 4: resumo_mem},
+            return ChatResponse(
+                conversa_id=conversa_id,
+                resposta="Não foi possível recuperar o PEI salvo. Confira o documento no painel do aluno antes de exportar.",
             )
 
         nome_seguro = "".join(c if c.isalnum() else "_" for c in nome_aluno_limpo).strip("_") or f"aluno_{id_aluno}"
@@ -958,7 +1305,7 @@ async def post_chat(
         )
     else:
         resposta_ia = await gerar_resposta_async(
-            prompt=prompt,
+            prompt=prompt.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt,
             contexto_rag=contexto_combinado,
             fontes_referencia=fontes_docs,
             formato_referencias="discreto",
@@ -1121,12 +1468,14 @@ async def testar_analisador_chat(
 @router.post("/alunos/{id_aluno}/adaptar-atividade", response_model=ChatResponse)
 async def adaptar_atividade_aluno_endpoint(
     id_aluno: int,
+    background_tasks: BackgroundTasks,
     payload: ChatRequest,
     usuario_autenticado: dict[str, Any] = Depends(verificar_token_jwt),
 ) -> ChatResponse:
     """Rota dedicada para criação de atividade adaptada de um aluno com envio e retorno de arquivo."""
     payload.gerar_arquivo_atividade = True
     return await post_chat(
+        background_tasks=background_tasks,
         id_aluno=id_aluno,
         payload=payload,
         usuario_autenticado=usuario_autenticado,

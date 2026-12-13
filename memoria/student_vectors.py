@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import os
 import re
@@ -11,6 +12,8 @@ from typing import Any, Optional
 
 from db_client import buscar_vetores_aluno_db, salvar_vetores_aluno_db
 from guardrails import sanitizar_dados_sensiveis
+
+logger = logging.getLogger(__name__)
 
 _EMBEDDER_LOCAL: Any = None
 _EMBEDDER_INICIALIZADO = False
@@ -147,7 +150,14 @@ async def indexar_contexto_aluno_pgvector(
             token=token,
         )
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Falha ao indexar memória vetorial do aluno %s (origem=%s): %s",
+            id_aluno,
+            origem,
+            exc,
+            exc_info=True,
+        )
         return False
 
 
@@ -168,5 +178,11 @@ async def buscar_contexto_vetorial_aluno(
             disciplina=disciplina,
             token=token,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Falha ao buscar memória vetorial do aluno %s: %s",
+            id_aluno,
+            exc,
+            exc_info=True,
+        )
         return {"id_aluno": id_aluno, "trechos": [], "disciplinas_pei": []}

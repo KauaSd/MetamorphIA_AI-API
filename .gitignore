@@ -28,7 +28,13 @@ api_db/
 
 # Banco vetorial e dados
 data/
-PEI-estilo/
+PEI-estilo/*
+!PEI-estilo/MODELO_PEI_2026.docx
 
 
-tests/
+tests/*
+!tests/test_guardrails_escopo.py
+!tests/test_dashboard_memoria_metas_chroma.py
+!tests/test_security_and_pei_flow.py
+!tests/test_dashboard_disciplinas_indicadores.py
+!tests/test_chat_contexto_rag.py

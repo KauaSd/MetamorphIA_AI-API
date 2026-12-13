@@ -239,7 +239,7 @@ _PADROES_PROGRAMACAO_OU_SCRIPT = [
     ),
     re.compile(
         r"\b(?:gerar|escrev[ae]|cri[ae]|fa[cç]a|monte|gere|mand[ae])\s+"
-        r"(?:um\s+|o\s+)?(?:codigo|c[oó]digo|script|algoritmo|programa(?:\s+de\s+computador)?|promptscript)\b",
+        r"(?:um\s+|o\s+)?(?:codigo|c[oó]digo|script|algoritmo|programa\s+de\s+computador|promptscript)\b",
         re.IGNORECASE,
     ),
     re.compile(r"\bprompt\s*script\b", re.IGNORECASE),
@@ -268,6 +268,44 @@ _PADROES_CODIGO_SAIDA = [
     re.compile(r"```(?:python|js|javascript|ts|typescript|java|sql|html|css|bash|sh|c|cpp|php)?\s*\n", re.IGNORECASE),
     re.compile(r"(?m)^\s*(?:def\s+\w+\s*\(|function\s+\w+\s*\(|class\s+\w+\s*[:{]|import\s+\w+|SELECT\s+.+\s+FROM\s+)", re.IGNORECASE),
 ]
+
+
+_CONTEUDO_AVANCADO = re.compile(
+    r"\b(?:calculo (?:diferencial|integral)|equac(?:ao diferencial|oes diferenciais)|"
+    r"trigonometria|transformada de laplace|algebra linear|calculo infinitesimal|"
+    r"integrais (?:definidas|indefinidas)|integral (?:definida|indefinida)|"
+    r"derivadas? (?:de (?:uma? )?funcao|e integrais?)|"
+    r"(?:ensinar|aprender|explicar|calcular|estudar|sobre) (?:as? |os? )?(?:derivadas?|integrais)\b)"
+)
+_PEDIDO_CODIGO = re.compile(
+    r"\b(?:programe|codifique|(?:ensine|ensinar|aprender) a programar)\b|"
+    r"\b(?:em|usando) (?:python|javascript|typescript|java|sql|html|css|php|ruby|rust|c\+\+|c#)(?!\w)|"
+    r"\b(?:crie|gere|desenvolva|implemente|escreva) (?:um |uma |o |a )?"
+    r"(?:app|aplicativo|website|site|software|macro|script|pseudocodigo|programa de computador)\b|"
+    r"\b(?:crie|escreva|gere) um programa(?:[.!?]|$)"
+)
+
+def ano_fora_do_fundamental_i(ano: str) -> bool:
+    serie = _remover_acentos(ano or "").lower()
+    return bool(re.search(
+        r"\b(?:ensino medio|fundamental (?:ii|2)|anos finais|educacao infantil|"
+        r"(?:[6-9]|sexto|setimo|oitavo|nono)\s*[º°oaª]?\s*(?:ano|serie))\b",
+        serie,
+    ))
+
+
+def limite_pedagogico(texto: str) -> str:
+    normalizado = _remover_acentos(texto).lower()
+    if ano_fora_do_fundamental_i(normalizado):
+        return "Posso ajudar com o planejamento do 1º ao 5º ano. Qual é a habilidade da sua turma?"
+    topico = re.sub(r"palavras? (?:primitivas? e )?derivadas?", "vocabulario", normalizado)
+    if _CONTEUDO_AVANCADO.search(topico):
+        return ("O foco da MetamorphIA é o 1º ao 5º ano. Podemos explorar padrões, "
+                "medidas e mudanças de quantidade. Qual habilidade a turma está trabalhando?")
+    if _PEDIDO_CODIGO.search(normalizado):
+        return MENSAGEM_RECUSA_PROGRAMACAO_OU_RESPOSTA
+    proibido, mensagem = detectar_pedido_programacao_ou_resposta_pronta(texto)
+    return mensagem if proibido else ""
 
 
 def detectar_pedido_programacao_ou_resposta_pronta(texto: str) -> tuple[bool, str]:
@@ -330,8 +368,8 @@ def validar_escopo_pedagogico(
     texto_limpo = texto.strip()
     texto_lower = _remover_acentos(texto_limpo.lower())
 
-    eh_proibido, msg_proibicao = detectar_pedido_programacao_ou_resposta_pronta(texto_limpo)
-    if eh_proibido:
+    msg_proibicao = limite_pedagogico(texto_limpo)
+    if msg_proibicao:
         return False, msg_proibicao
 
     if eh_pedido_explicitamente_fora_escopo(texto_limpo):
@@ -361,7 +399,14 @@ def garantir_referencias_finais(
     fontes_consultadas: list[dict[str, Any]],
     formato: str = "discreto",
 ) -> str:
-    if not resposta_ia or not fontes_consultadas:
+    if not resposta_ia:
+        return resposta_ia
+    # A atribuição final é construída pelo servidor a partir da consulta real.
+    resposta_ia = re.sub(
+        r"(?:^|\s+)\*{0,2}(?:📚\s*)?(?:fonte base|fontes? consultadas?|baseado em)\s*:[^\n]*\*{0,2}\s*$",
+        "", resposta_ia, flags=re.I,
+    ).rstrip()
+    if not fontes_consultadas:
         return resposta_ia
 
     nomes_fontes: list[str] = []
@@ -370,7 +415,12 @@ def garantir_referencias_finais(
         nome = f.get("titulo") or f.get("citacao_padrao") or f.get("source")
         if nome and nome not in nomes_vistos:
             nomes_vistos.add(nome)
-            nomes_fontes.append(nome)
+            url = f.get("url") or ""
+            pagina = f.get("pagina")
+            if url.startswith("https://") and isinstance(pagina, int) and pagina > 0:
+                nomes_fontes.append(f"[{nome}, p. {pagina} do PDF]({url}#page={pagina})")
+            else:
+                nomes_fontes.append(nome)
 
     if not nomes_fontes:
         return resposta_ia
@@ -379,9 +429,6 @@ def garantir_referencias_finais(
         texto_fontes = nomes_fontes[0]
     else:
         texto_fontes = ", ".join(nomes_fontes[:-1]) + " e " + nomes_fontes[-1]
-
-    if "*Fonte base:" in resposta_ia or "*📚 Baseado" in resposta_ia:
-        return resposta_ia
 
     return f"{resposta_ia.strip()}\n\n*Fonte base: {texto_fontes}*"
 

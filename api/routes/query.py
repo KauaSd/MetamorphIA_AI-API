@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import asyncio
 import base64
-import json
 import re
 from typing import Any, Optional
 import uuid
@@ -18,16 +18,18 @@ from arquivo_utils import (
     para_data_url_docx,
     para_data_url_pdf,
 )
-from auth_jwt import verificar_token_jwt
+from auth_jwt import verificar_token_jwt, validar_permissao_chat_usuario
 from cache_utils import BoundedTTLCache
 from guardrails import (
     MENSAGEM_ALERTA_DADOS_SENSIVEIS,
     detectar_prompt_injection,
+    ano_fora_do_fundamental_i,
+    limite_pedagogico,
     sanitizar_dados_sensiveis,
     validar_e_higienizar_entrada,
 )
 from llm_client import gerar_resposta_async
-from memoria.queries import buscar_documentos_referencia
+from memoria.queries import buscar_documentos_referencia, montar_bloco_documentos_referencia
 from api.schemas.response import AlunoResponse
 from schemas import AnexoItem
 
@@ -45,7 +47,7 @@ class AdaptarAtividadeRequest(BaseModel):
     nome_aluno: Optional[str] = Field(None, max_length=150, description="Nome do estudante para cabeçalho do documento")
     arquivo_nome: Optional[str] = Field(None, max_length=255, description="Nome do arquivo enviado pelo professor")
     arquivo_base64: Optional[str] = Field(None, description="Conteúdo do arquivo enviado em base64 ou Data URL")
-    anexos: Optional[list[AnexoItem]] = Field(default=None, description="Lista de arquivos anexados pelo professor")
+    anexos: Optional[list[AnexoItem]] = Field(default=None, max_length=5, description="Lista de arquivos anexados pelo professor")
     modo_adaptacao: Optional[str] = Field(default=None, description="fiel | template")
     template_id: Optional[str] = Field(default=None, description="ID do template pedagógico")
     formato_saida: Optional[str] = Field(default="docx", description="docx | pdf")
@@ -79,6 +81,9 @@ async def adaptar_atividade_endpoint(
     payload: AdaptarAtividadeRequest,
     _usuario_autenticado: dict[str, Any] = Depends(verificar_token_jwt),
 ) -> AdaptarAtividadeResponse:
+    validar_permissao_chat_usuario(_usuario_autenticado)
+    if ano_fora_do_fundamental_i(payload.ano_escolar or ''):
+        raise HTTPException(status_code=422, detail='A adaptação atende turmas do 1º ao 5º ano.')
     textos_extraidos: list[str] = []
     nome_arq_origem = payload.arquivo_nome or ""
 
@@ -109,14 +114,15 @@ async def adaptar_atividade_endpoint(
         )
 
     texto_combinado = " ".join(
-        filter(None, [atividade_bruta, payload.neurodivergencia, payload.ano_escolar, payload.objetivo_pedagogico])
+        filter(None, [atividade_bruta, payload.neurodivergencia, payload.ano_escolar, payload.objetivo_pedagogico, payload.instrucoes_ia])
     )
     eh_ataque, msg_inj = detectar_prompt_injection(texto_combinado)
-    if eh_ataque:
+    recusa = msg_inj if eh_ataque else limite_pedagogico(texto_combinado)
+    if recusa:
         return AdaptarAtividadeResponse(
             atividade_original=atividade_bruta,
             neurodivergencia=payload.neurodivergencia,
-            adaptacoes_sugeridas=msg_inj,
+            adaptacoes_sugeridas=recusa,
             recursos_recomendados=[],
         )
 
@@ -134,8 +140,8 @@ async def adaptar_atividade_endpoint(
             recursos_recomendados=[],
         )
 
-    termo_busca = f"adaptação atividade {neurodiv_limpa} {atividade_limpa[:80]}"
-    fontes = buscar_documentos_referencia(termo_busca, n_results=3)
+    termo_busca = f"{ano_limpo} adaptação atividade {neurodiv_limpa} {atividade_limpa[:80]}"
+    fontes = await asyncio.to_thread(buscar_documentos_referencia, termo_busca, n_results=3)
 
     from templates_atividades import obter_template_por_id
 
@@ -176,6 +182,7 @@ ESTRUTURE SUA RESPOSTA EM:
 
     resposta_texto = await gerar_resposta_async(
         prompt=prompt,
+        contexto_rag=montar_bloco_documentos_referencia(fontes),
         fontes_referencia=fontes,
         formato_referencias="discreto",
     )
@@ -328,11 +335,15 @@ async def perguntar_ia_post(
     payload: PerguntaRequest,
     _usuario_autenticado: dict[str, Any] = Depends(verificar_token_jwt),
 ) -> dict[str, str]:
+    validar_permissao_chat_usuario(_usuario_autenticado)
+    recusa = limite_pedagogico(payload.instrucoes_ia or "")
+    if recusa:
+        return {"resposta": recusa}
     valido, pergunta_segura, msg_erro = validar_e_higienizar_entrada(payload.pergunta)
     if not valido:
         return {"resposta": msg_erro}
 
-    fontes = buscar_documentos_referencia(pergunta_segura, n_results=3)
+    fontes = await asyncio.to_thread(buscar_documentos_referencia, pergunta_segura, n_results=3)
     prompt_pergunta = pergunta_segura
     if payload.instrucoes_ia and payload.instrucoes_ia.strip():
         inst_limpa, _ = sanitizar_dados_sensiveis(payload.instrucoes_ia.strip())
@@ -342,62 +353,32 @@ async def perguntar_ia_post(
         )
     resposta = await gerar_resposta_async(
         prompt_pergunta,
+        contexto_rag=montar_bloco_documentos_referencia(fontes),
         fontes_referencia=fontes,
         formato_referencias="discreto",
     )
     return {"resposta": resposta}
 
 
-@Queryrouter.get("/enviaTxtIA/{pergunta}")
-async def enviaTxtIA(
-    pergunta: str,
-    _usuario_autenticado: dict[str, Any] = Depends(verificar_token_jwt),
-) -> dict[str, str]:
-    fontes = buscar_documentos_referencia(pergunta, n_results=2)
-    return {"resposta": await gerar_resposta_async(pergunta, fontes_referencia=fontes)}
+class DescricaoAlunoRequest(BaseModel):
+    descricao: str = Field(min_length=1, max_length=5000)
 
 
-@Queryrouter.get("/Envia/{DescAl}", response_model=AlunoResponse)
+@Queryrouter.post("/descricao-aluno", response_model=AlunoResponse)
 async def enviaInfoAluno(
-    DescAl: str,
+    payload: DescricaoAlunoRequest,
     _usuario_autenticado: dict[str, Any] = Depends(verificar_token_jwt),
 ) -> AlunoResponse:
-    eh_ataque, msg_inj = detectar_prompt_injection(DescAl)
+    validar_permissao_chat_usuario(_usuario_autenticado)
+    descricao = payload.descricao
+    eh_ataque, msg_inj = detectar_prompt_injection(descricao)
     if eh_ataque:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=msg_inj,
         )
-    desc_limpa, _ = sanitizar_dados_sensiveis(DescAl)
+    desc_limpa, _ = sanitizar_dados_sensiveis(descricao)
 
-    prompt = f"""
-Gere um JSON com as seguintes informações de um aluno. Retorne APENAS o JSON, sem explicações, sem texto adicional, sem blocos de código markdown.
-
-Campos obrigatórios (use string vazia "" se não souber ou não houver informação):
-- "nome": nome completo do aluno
-- "idade": idade do aluno (número inteiro, ou null se não souber)
-- "serie": série/ano escolar do aluno
-- "neurodivergencia": diagnóstico de neurodivergência do aluno (ex: TDAH, TEA, Dislexia)
-- "diagnosticado": true se tiver diagnóstico confirmado, false se for suspeita do professor, ou null se não houver nenhuma indicação
-- "descricao": descrição geral do aluno com foco em comportamento e aprendizado, sem repetir a neurodivergência já informada no campo anterior
-
-Informações disponíveis:
-{desc_limpa}
-
-Exemplo de saída esperada:
-{{"nome":"João Silva","idade":10,"serie":"5º ano","neurodivergencia":"TDAH","diagnosticado":true,"descricao":"Aluno comunicativo..."}}
-"""
-    result = await gerar_resposta_async(prompt, aplicar_guardrails=False)
-
-    match = re.search(r"\{.*\}", result, re.DOTALL)
-    if match:
-        try:
-            dados = json.loads(match.group(0))
-            return AlunoResponse.model_validate(dados)
-        except Exception:
-            pass
-
-    # Fallback determinístico quando o provedor estiver em modo mock ou retornar texto livre
     idade_match = re.search(r"\b(\d{1,2})\s*anos?\b", desc_limpa, re.IGNORECASE)
     serie_match = re.search(r"\b(\d+[º°o]?\s*ano(?:\s+do\s+ensino\s+\w+)?)\b", desc_limpa, re.IGNORECASE)
     neuro_match = re.search(r"\b(TEA|TDAH|Dislexia|Discalculia|TOD|Autismo)\b", desc_limpa, re.IGNORECASE)
@@ -407,6 +388,6 @@ Exemplo de saída esperada:
         idade=int(idade_match.group(1)) if idade_match else None,
         serie=serie_match.group(1) if serie_match else "",
         neurodivergencia=neuro_match.group(1).upper() if neuro_match else "",
-        diagnosticado=(False if tem_suspeita else True) if neuro_match else None,
+        diagnosticado=False if neuro_match and tem_suspeita else None,
         descricao=desc_limpa,
     )

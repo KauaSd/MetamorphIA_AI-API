@@ -469,6 +469,29 @@ def destilar_e_auditar_chunk(
     return ResultadoDestilacao(texto_seguro, menor_similaridade, aprovado=True)
 
 
+def _fichas_curadas(caminho: Path, fonte: dict, limite: Optional[int]) -> list[dict]:
+    if hashlib.sha256(caminho.read_bytes()).hexdigest() != fonte["sha256"]:
+        raise ValueError(f"O PDF {caminho.name} difere da edição revisada. Confira as páginas antes de indexar.")
+    metadados = {k: v for k, v in fonte.items() if k != "fichas"}
+    paginas = PdfReader(str(caminho)).pages
+    resultado = []
+    for ficha in fonte["fichas"][:limite]:
+        pagina = ficha["pagina"]
+        original = paginas[pagina - 1].extract_text() or ""
+        if not original.strip() or ("ano" in ficha and ficha["id"] not in original):
+            raise ValueError(f"Referência de página inválida: {caminho.name}, {pagina}, {ficha['id']}")
+        similaridade, _ = calcular_similaridade(original, ficha["texto"])
+        if similaridade >= 0.20:
+            raise ValueError(f"A ficha {ficha['id']} precisa de revisão autoral.")
+        resultado.append({
+            "id": f"curadoria:{caminho.name}:{ficha['id']}",
+            "texto": ficha["texto"],
+            "metadata": {**metadados, **{k: v for k, v in ficha.items() if k != "texto"},
+                         "source": caminho.name, "total_paginas": len(paginas), "similarity": similaridade},
+        })
+    return resultado
+
+
 def extrair_chunks_de_pdf(
     caminho_pdf: Path,
     destilar: bool = True,
@@ -476,6 +499,10 @@ def extrair_chunks_de_pdf(
 ) -> list[dict[str, Any]]:
     """Extrai texto e metadados de todas as páginas do PDF, aplicando destilação e auditoria."""
     nome_arquivo = caminho_pdf.name
+    catalogo_curado = Path(__file__).resolve().parent / "memoria" / "fontes_curadas.json"
+    fonte = json.loads(catalogo_curado.read_text(encoding="utf-8")).get(nome_arquivo)
+    if fonte:
+        return _fichas_curadas(caminho_pdf, fonte, limite_chunks)
     info_doc = CATALOGO_DOCUMENTOS.get(
         nome_arquivo,
         {
@@ -565,13 +592,19 @@ def indexar_documentos(
     destilar: bool = True,
     limite_chunks_por_doc: Optional[int] = None,
     tamanho_lote: int = 100,
+    arquivos: Optional[list[str]] = None,
 ) -> int:
     """Lê os PDFs, destila e audita (< 20%) cada chunk e indexa no ChromaDB."""
     pasta_raw = Path(pasta_raw)
     caminho_chroma = Path(caminho_chroma)
     caminho_chroma.mkdir(parents=True, exist_ok=True)
 
-    arquivos_pdf = sorted(pasta_raw.glob("*.pdf"))
+    if arquivos:
+        if recriar_colecao:
+            raise ValueError("A inclusão seletiva exige manter a coleção.")
+        arquivos_pdf = [pasta_raw / nome for nome in arquivos]
+    else:
+        arquivos_pdf = sorted(pasta_raw.glob("*.pdf"))
     if not arquivos_pdf:
         print(f"Nenhum arquivo PDF encontrado em {pasta_raw}")
         return 0
@@ -666,12 +699,14 @@ def main() -> None:
         default=None,
         help="Limita o número de chunks por documento (útil para testes rápidos).",
     )
+    parser.add_argument("--arquivos", nargs="+", help="Adicionar apenas estes PDFs, preservando o acervo.")
     args = parser.parse_args()
 
     indexar_documentos(
         pasta_raw=args.raw_dir,
         caminho_chroma=args.chroma_dir,
-        recriar_colecao=not args.manter_colecao,
+        recriar_colecao=not (args.manter_colecao or args.arquivos),
+        arquivos=args.arquivos,
         destilar=not args.sem_destilar,
         limite_chunks_por_doc=args.limite_chunks_por_doc,
     )

@@ -7,11 +7,31 @@ exclusivamente no banco relacional (API-DB) e no Supabase Storage.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional
 
 import chromadb
 from config import get_settings
+
+logger = logging.getLogger(__name__)
+
+
+def verificar_acervo_documentos(persist_directory: Optional[str] = None) -> int:
+    """Confere se o ChromaDB tem documentos e grita no log quando o RAG está vazio."""
+    try:
+        total = obter_colecao_documentos(persist_directory).count()
+        if total == 0:
+            logger.warning(
+                "ChromaDB vazio em %s: nenhum documento de referência será usado pelo RAG.",
+                persist_directory or get_settings().CHROMA_PATH,
+            )
+        else:
+            logger.info("ChromaDB com %s documentos de referência disponíveis.", total)
+        return total
+    except Exception as exc:
+        logger.warning("Não foi possível verificar o acervo do ChromaDB: %s", exc)
+        return -1
 
 
 def obter_cliente_chroma(persist_directory: Optional[str] = None) -> chromadb.PersistentClient:

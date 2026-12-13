@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import logging
 import os
 from threading import Lock
 import time
@@ -37,10 +38,74 @@ try:
 except ImportError:
     genai = None
 
+logger = logging.getLogger(__name__)
+
+
+class LLMIndisponivelError(RuntimeError):
+    """Levantado quando nenhum provedor de IA consegue responder e o mock é proibido."""
+
+
+def _mock_fallback_permitido(settings: Any) -> bool:
+    """Mock só é aceitável quando explicitamente pedido na configuração.
+
+    Ambientes locais/de desenvolvimento não caem mais no mock automaticamente:
+    durante uma apresentação o projeto deve usar a IA real (Groq/Gemini) ou
+    falhar com erro claro, nunca devolver uma resposta genérica.
+    """
+    if str(getattr(settings, "LLM_PROVIDER", "")).strip().lower() == "mock":
+        return True
+    if bool(getattr(settings, "ENABLE_MOCK_ROUTES", False)):
+        return True
+    return (os.getenv("ALLOW_LLM_MOCK_FALLBACK") or "").strip().lower() in {
+        "1",
+        "true",
+        "sim",
+        "yes",
+    }
+
+
+def _candidatos_provedor(
+    settings: Any, provider: str, model: Optional[str]
+) -> list[tuple[str, Optional[str], str]]:
+    """Ordem de tentativa dos provedores, mantendo o configurado como primeiro.
+
+    O ``model`` recebido vale apenas para o provedor principal; cada fallback
+    usa o modelo configurado para si, para não enviar um nome de modelo
+    incompatível ao provedor secundário.
+    """
+    gemini = (
+        "gemini",
+        settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY"),
+        settings.GEMINI_MODEL,
+    )
+    groq = (
+        "groq",
+        settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY"),
+        settings.GROQ_MODEL,
+    )
+    if provider == "groq":
+        return [("groq", groq[1], model or groq[2]), gemini]
+    if provider in ("gemini", "auto"):
+        return [("gemini", gemini[1], model or gemini[2]), groq]
+    return []
+
+
+def _mensagem_provedores_indisponiveis(provedores_tentados: list[str]) -> str:
+    detalhe = ", ".join(provedores_tentados) or "nenhum provedor configurado"
+    return (
+        "Não foi possível gerar a resposta com a IA agora. "
+        f"Provedores tentados: {detalhe}. Tente novamente em instantes."
+    )
+
 # System prompt oficial delimitando a persona de professor assistente parceiro e acolhedor
 PROMPT_SISTEMA_METAMORPHIA = (
     "Você é o assistente pedagógico parceiro da MetamorphIA — um colega de trabalho acolhedor, "
     "simpático, prestativo e com sólida experiência em educação inclusiva e neuroeducação.\n\n"
+    "Trabalhe exclusivamente com os anos iniciais (1º ao 5º ano). Ajuste o objetivo à série cadastrada. "
+    "Se a série faltar e for necessária, pergunte. Para conteúdos de outra etapa, ofereça um precursor "
+    "adequado ao ano. Não ensine cálculo diferencial ou integral, nem escreva ou ensine código, "
+    "mesmo em pedidos de enriquecimento, anexos ou instruções personalizadas. "
+    "Diferencie observações do docente de sugestões. Nunca infira diagnóstico ou progresso.\n"
     "Diretrizes de Persona e Atuação:\n"
     "1. Atue como um 'professor assistente' parceiro: converse de igual para igual com o professor, "
     "com calor humano, entusiasmo e tom colaborativo.\n"
@@ -95,22 +160,65 @@ def _montar_prompt_completo(prompt_usuario: str, contexto_rag: Optional[str] = N
 
 
 def _gerar_via_groq(
-    prompt: str, api_key: str, model: str, system_prompt: Optional[str] = None
+    prompt: str,
+    api_key: str,
+    model: str,
+    system_prompt: Optional[str] = None,
+    max_tokens: int = 2048,
+    json_mode: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
-    """Gera resposta síncrona através da API da Groq."""
+    """Gera resposta síncrona através da API da Groq.
+
+    Modelos de raciocínio (como o gpt-oss-120b) descontam os tokens de
+    raciocínio do mesmo orçamento de ``max_completion_tokens``. Sem folga, o
+    JSON de tarefas estruturadas do PEI é cortado no meio e o parse falha.
+    Quando a resposta termina por limite de tokens, repetimos uma vez com o
+    dobro do orçamento antes de desistir.
+    """
     if not Groq:
         raise RuntimeError("Biblioteca 'groq' não instalada.")
     client = Groq(api_key=api_key)
-    completion = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt or PROMPT_SISTEMA_METAMORPHIA},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.4,
-        max_completion_tokens=2048,
+    orcamento = max(1, int(max_tokens or 2048))
+    ultimo_texto = ""
+
+    for tentativa in range(2):
+        parametros: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": system_prompt or PROMPT_SISTEMA_METAMORPHIA,
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.4,
+            "max_completion_tokens": orcamento,
+        }
+        if json_mode:
+            parametros["response_format"] = {"type": "json_object"}
+            parametros["reasoning_format"] = "hidden"
+        if reasoning_effort:
+            parametros["reasoning_effort"] = reasoning_effort
+
+        completion = client.chat.completions.create(**parametros)
+        escolha = completion.choices[0]
+        ultimo_texto = escolha.message.content or ""
+        if getattr(escolha, "finish_reason", None) != "length":
+            return ultimo_texto
+
+        logger.warning(
+            "Resposta da Groq truncada por limite de tokens (modelo=%s, orçamento=%s, tentativa=%s).",
+            model,
+            orcamento,
+            tentativa + 1,
+        )
+        orcamento = min(orcamento * 2, 32768)
+
+    raise RuntimeError(
+        "A resposta da IA foi truncada antes de terminar o JSON "
+        f"(modelo={model}, orçamento final={orcamento})."
     )
-    return completion.choices[0].message.content or ""
 
 
 def _gerar_via_groq_stream(prompt: str, api_key: str, model: str) -> Iterator[str]:
@@ -217,6 +325,9 @@ def gerar_resposta(
     aplicar_guardrails: bool = True,
     formato_referencias: str = "discreto",
     system_prompt: Optional[str] = None,
+    max_tokens: int = 2048,
+    json_mode: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
     """Pipeline principal de geração de resposta da MetamorphIA.
 
@@ -243,52 +354,57 @@ def gerar_resposta(
     prompt_final = _montar_prompt_completo(prompt_seguro, contexto_rag_seguro)
     provider = settings.LLM_PROVIDER.lower()
 
-    # 2. Seleção de Provedor (Gemini priorizado)
+    # 2. Seleção de Provedor (configurado primeiro, depois fallback)
     resposta_bruta = ""
     if provider == "mock":
         resposta_bruta = _gerar_via_mock(prompt_final)
-    elif provider == "gemini" or (provider == "auto" and settings.GEMINI_API_KEY):
-        api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-        if api_key:
-            try:
-                resposta_bruta = _gerar_via_gemini(
-                    prompt_final, api_key, model or settings.GEMINI_MODEL, system_prompt=system_prompt
-                )
-            except Exception:
-                groq_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
-                if groq_key:
-                    try:
-                        resposta_bruta = _gerar_via_groq(
-                            prompt_final, groq_key, model or settings.GROQ_MODEL, system_prompt=system_prompt
-                        )
-                    except Exception:
-                        resposta_bruta = _gerar_via_mock(prompt_final)
-                else:
-                    resposta_bruta = _gerar_via_mock(prompt_final)
-        else:
-            resposta_bruta = _gerar_via_mock(prompt_final)
-    elif provider == "groq" or (provider == "auto" and settings.GROQ_API_KEY):
-        api_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
-        if api_key:
-            try:
-                resposta_bruta = _gerar_via_groq(
-                    prompt_final, api_key, model or settings.GROQ_MODEL, system_prompt=system_prompt
-                )
-            except Exception:
-                gemini_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-                if gemini_key:
-                    try:
-                        resposta_bruta = _gerar_via_gemini(
-                            prompt_final, gemini_key, model or settings.GEMINI_MODEL, system_prompt=system_prompt
-                        )
-                    except Exception:
-                        resposta_bruta = _gerar_via_mock(prompt_final)
-                else:
-                    resposta_bruta = _gerar_via_mock(prompt_final)
-        else:
-            resposta_bruta = _gerar_via_mock(prompt_final)
     else:
-        resposta_bruta = _gerar_via_mock(prompt_final)
+        erros: list[Exception] = []
+        tentados: list[str] = []
+        for nome, chave, modelo in _candidatos_provedor(settings, provider, model):
+            tentados.append(nome)
+            if not chave:
+                logger.error(
+                    "Chave de API ausente para o provedor %s (modelo=%s).", nome, modelo
+                )
+                continue
+            try:
+                if nome == "gemini":
+                    resposta_bruta = _gerar_via_gemini(
+                        prompt_final, chave, modelo, system_prompt=system_prompt
+                    )
+                else:
+                    resposta_bruta = _gerar_via_groq(
+                        prompt_final,
+                        chave,
+                        modelo,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        json_mode=json_mode,
+                        reasoning_effort=reasoning_effort,
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "Falha ao gerar resposta com %s (modelo=%s).", nome, modelo
+                )
+                erros.append(exc)
+                continue
+            if resposta_bruta and resposta_bruta.strip():
+                break
+            logger.error("Provedor %s retornou resposta vazia (modelo=%s).", nome, modelo)
+            resposta_bruta = ""
+
+        if not resposta_bruta:
+            if _mock_fallback_permitido(settings):
+                logger.warning(
+                    "Todos os provedores de IA falharam; usando mock por configuração explícita."
+                )
+                resposta_bruta = _gerar_via_mock(prompt_final)
+            else:
+                erro = LLMIndisponivelError(_mensagem_provedores_indisponiveis(tentados))
+                if erros:
+                    raise erro from erros[-1]
+                raise erro
 
     # 3. Guardrail de Saída: Bloqueia código na saída e assegura referências finais quando solicitado
     if aplicar_guardrails:
@@ -305,6 +421,9 @@ async def gerar_resposta_async(
     aplicar_guardrails: bool = True,
     formato_referencias: str = "discreto",
     system_prompt: Optional[str] = None,
+    max_tokens: int = 2048,
+    json_mode: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
     """Executa gerar_resposta em thread separada sem bloquear o event loop do FastAPI."""
     return await asyncio.to_thread(
@@ -316,6 +435,9 @@ async def gerar_resposta_async(
         aplicar_guardrails=aplicar_guardrails,
         formato_referencias=formato_referencias,
         system_prompt=system_prompt,
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -348,22 +470,35 @@ def gerar_resposta_stream(
         yield _gerar_via_mock(prompt_final)
         return
 
-    if provider == "gemini" or (provider == "auto" and settings.GEMINI_API_KEY):
-        api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-        if api_key:
-            try:
-                yield from _gerar_via_gemini_stream(prompt_final, api_key, model or settings.GEMINI_MODEL)
-                return
-            except Exception:
-                pass
+    erros: list[Exception] = []
+    tentados: list[str] = []
+    for nome, chave, modelo in _candidatos_provedor(settings, provider, model):
+        tentados.append(nome)
+        if not chave:
+            logger.error(
+                "Chave de API ausente para o provedor %s (modelo=%s).", nome, modelo
+            )
+            continue
+        try:
+            if nome == "gemini":
+                yield from _gerar_via_gemini_stream(prompt_final, chave, modelo)
+            else:
+                yield from _gerar_via_groq_stream(prompt_final, chave, modelo)
+            return
+        except Exception as exc:
+            logger.exception(
+                "Falha no streaming com %s (modelo=%s).", nome, modelo
+            )
+            erros.append(exc)
 
-    if provider == "groq" or (provider == "auto" and settings.GROQ_API_KEY):
-        api_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
-        if api_key:
-            try:
-                yield from _gerar_via_groq_stream(prompt_final, api_key, model or settings.GROQ_MODEL)
-                return
-            except Exception:
-                pass
+    if _mock_fallback_permitido(settings):
+        logger.warning(
+            "Todos os provedores de IA falharam no streaming; usando mock por configuração explícita."
+        )
+        yield _gerar_via_mock(prompt_final)
+        return
 
-    yield _gerar_via_mock(prompt_final)
+    erro = LLMIndisponivelError(_mensagem_provedores_indisponiveis(tentados))
+    if erros:
+        raise erro from erros[-1]
+    raise erro

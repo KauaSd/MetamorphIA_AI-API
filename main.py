@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import io
+import logging
 from pathlib import Path
 import zipfile
 
@@ -20,6 +21,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 
+from api.http_errors import handler_llm_indisponivel
 from api.routes.chat import router as chat_router
 from api.routes.dashboard_aluno import router as dashboard_aluno_router
 from api.routes.mock import router as mock_router
@@ -27,6 +29,10 @@ from api.routes.pei import router as pei_router
 from api.routes.query import Queryrouter as query_router
 from auth_jwt import decodificar_token_jwt
 from config import get_settings
+from llm_client import LLMIndisponivelError
+from memoria.chroma_client import verificar_acervo_documentos
+
+logger = logging.getLogger(__name__)
 
 _AMBIENTES_DEV_HOMOLOG = {"development", "dev", "test", "testing", "homologacao", "homolog", "staging", "local"}
 _ASSETS_PERMITIDOS_SUPABASE = {"chroma.zip", "pei_estilo.zip"}
@@ -95,6 +101,11 @@ def _baixar_e_extrair_asset_supabase(object_name: str, destino_dir: Path) -> Non
     print(f"[Startup] Asset {object_name} restaurado em {destino_dir}.")
 
 
+def _verificar_acervo_chroma(cfg) -> int:
+    """Mantido como atalho local para a checagem compartilhada do acervo."""
+    return verificar_acervo_documentos(cfg.CHROMA_PATH)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = get_settings()
@@ -116,6 +127,7 @@ async def lifespan(_app: FastAPI):
                 _baixar_e_extrair_asset_supabase("pei_estilo.zip", pei_dir)
             except Exception as exc:
                 print(f"[Aviso] Falha ao restaurar pei_estilo.zip: {exc}")
+    _verificar_acervo_chroma(cfg)
     try:
         from memoria.chroma_client import descartar_colecao_memoria_legada
 
@@ -134,8 +146,14 @@ app = FastAPI(
     openapi_url=None if eh_producao else "/openapi.json",
     lifespan=lifespan,
 )
+async def _handler_llm_indisponivel(_request: Request, exc: LLMIndisponivelError):
+    """Alias fino para o handler compartilhado (compatibilidade/testes)."""
+    return await handler_llm_indisponivel(_request, exc)
+
+
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_exception_handler(LLMIndisponivelError, _handler_llm_indisponivel)
 app.add_middleware(SlowAPIMiddleware)
 
 cors_origins = [
@@ -204,8 +222,8 @@ async def health_deep() -> Response:
     try:
         from memoria.chroma_client import obter_colecao_documentos
 
-        obter_colecao_documentos(cfg.CHROMA_PATH).count()
-        chroma_status = "ok"
+        total = obter_colecao_documentos(cfg.CHROMA_PATH).count()
+        chroma_status = "ok" if total > 0 else "empty"
     except Exception:
         chroma_status = "error"
 
@@ -221,5 +239,5 @@ async def health_deep() -> Response:
     return Response(
         content=json.dumps(payload),
         media_type="application/json",
-        status_code=200 if saudavel else 503,
+        status_code=200 if db_status == "ok" and chroma_status != "error" else 503,
     )

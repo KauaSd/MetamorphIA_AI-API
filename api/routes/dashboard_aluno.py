@@ -239,6 +239,30 @@ _INDICADORES_FEEDBACK_ALUNO = (
 )
 
 
+_NEGACOES_META_CONCLUIDA = (
+    "não está",
+    "nao esta",
+    "ainda não",
+    "ainda nao",
+    "não conseguiu",
+    "nao conseguiu",
+    "não completou",
+    "nao completou",
+    "não fez",
+    "nao fez",
+)
+
+_SINAIS_CONCLUSAO_META = (
+    "conclu",
+    "complet",
+    "atingid",
+    "alcanc",
+    "ja esta fazendo",
+    "ja faz sozinho",
+    "fez sozinho",
+)
+
+
 def deve_atualizar_memoria_conversa(
     mensagem_usuario: str,
     resposta_ia: str,
@@ -252,6 +276,12 @@ def deve_atualizar_memoria_conversa(
     if not msg_lower or msg_lower in _TERMOS_OPERACIONAIS_DESCARTADOS:
         return False
 
+    msg_norm = _normalizar_texto_busca(msg_lower)
+    if any(sinal in msg_norm for sinal in _SINAIS_CONCLUSAO_META) and not any(
+        _normalizar_texto_busca(neg) in msg_norm for neg in _NEGACOES_META_CONCLUIDA
+    ):
+        return True
+
     if len(msg) >= 15 and any(ind in msg_lower for ind in _INDICADORES_FEEDBACK_ALUNO):
         return True
 
@@ -262,6 +292,29 @@ def deve_atualizar_memoria_conversa(
         return False
 
     return True
+
+
+def _montar_contexto_rag_documentos(fontes: list[dict[str, Any]]) -> str:
+    """Formata os trechos do ChromaDB para entrarem de fato no prompt do modelo."""
+    from guardrails import sanitizar_dados_sensiveis
+
+    linhas: list[str] = []
+    vistos: set[str] = set()
+    for doc in fontes or []:
+        texto = str(doc.get("texto") or "").strip()
+        if not texto or texto in vistos:
+            continue
+        vistos.add(texto)
+        titulo = str(
+            doc.get("titulo") or doc.get("source") or "Documento de Referência"
+        ).strip()
+        texto_seguro, _ = sanitizar_dados_sensiveis(texto)
+        pagina = doc.get("pagina")
+        rotulo = f"{titulo} (p. {pagina})" if pagina else titulo
+        linhas.append(f"[{rotulo}]: {texto_seguro}")
+    if not linhas:
+        return ""
+    return "DOCUMENTOS DE REFERÊNCIA (ChromaDB):\n" + "\n".join(linhas)
 
 
 def _limpar_markdown_perfil(texto: str) -> str:
@@ -328,7 +381,7 @@ async def get_aluno_descricao_breve(
     """Retorna uma descrição breve do aluno para exibição no card Perfil do Aluno."""
     token_jwt = usuario_autenticado.get("_raw_token")
     try:
-        aluno = await obter_aluno(id_aluno, token=token_jwt)
+        aluno = await obter_aluno(id_aluno, token=token_jwt, pedagogico=False)
     except Exception as exc:
         levantar_http_de_erro_db(exc, msg_nao_encontrado=f"Aluno {id_aluno} não encontrado.")
 
@@ -371,7 +424,7 @@ async def get_aluno_dashboard(
 ) -> AlunoDashboardResponse:
     token_jwt = usuario_autenticado.get("_raw_token")
     try:
-        aluno = await obter_aluno(id_aluno, token=token_jwt)
+        aluno = await obter_aluno(id_aluno, token=token_jwt, pedagogico=False)
     except Exception as exc:
         levantar_http_de_erro_db(exc, msg_nao_encontrado=f"Aluno {id_aluno} não encontrado.")
 
@@ -394,7 +447,7 @@ async def get_aluno_dashboard(
 
     conversas: list[dict[str, Any]] = []
     atividades_adaptadas = 0
-    engajamento_percent = 65 if pei_gerado else 50
+    engajamento_percent = None
     try:
         dados_conv = await listar_conversas_aluno_db(
             id_aluno, incluir_metricas=True, token=token_jwt
@@ -402,7 +455,7 @@ async def get_aluno_dashboard(
         if isinstance(dados_conv, dict):
             conversas = dados_conv.get("conversas", [])
             atividades_adaptadas = int(dados_conv.get("atividades_adaptadas", 0))
-            engajamento_percent = int(dados_conv.get("engajamento_percent", engajamento_percent))
+
     except Exception:
         pass
 
@@ -533,12 +586,7 @@ async def get_aluno_dashboard(
         pei_gerado=pei_gerado,
         atividades_adaptadas=atividades_adaptadas,
         engajamento_percent=engajamento_percent,
-        desempenho_por_area={
-            "matematica": 78,
-            "leitura": 64,
-            "escrita": 70,
-            "ciencias": 72,
-        },
+        desempenho_por_area={},
         historico_conversas=[ConversaResumo(**c) for c in conversas],
         peis_por_disciplina=peis_por_disciplina,
         metas_bimestre=metas,
@@ -557,11 +605,9 @@ def _normalizar_indicadores(
     saida: list[IndicadorDesenvolvimentoItem] = []
     for base in _INDICADORES_BASE:
         item_raw = mapa_bruto.get(base["id"], {})
-        try:
-            nivel = int(item_raw.get("nivel", base["nivel"]))
-        except Exception:
-            nivel = base["nivel"]
-        nivel = max(1, min(5, nivel))
+        nivel = item_raw.get("nivel")
+        if type(nivel) is not int or not 1 <= nivel <= 5:
+            continue
         saida.append(
             IndicadorDesenvolvimentoItem(
                 id=base["id"],
@@ -574,6 +620,17 @@ def _normalizar_indicadores(
             )
         )
     return saida
+
+
+def _truncar_em_palavra(texto: str, limite: int = 140) -> str:
+    """Trunca o texto no limite sem cortar palavras ao meio."""
+    if len(texto) <= limite:
+        return texto
+    corte = texto[: max(1, limite - 3)].rstrip()
+    ultimo_espaco = corte.rfind(" ")
+    if ultimo_espaco >= limite // 3:
+        corte = corte[:ultimo_espaco]
+    return corte.rstrip(",;:. ") + "..."
 
 
 def _normalizar_metas(
@@ -594,150 +651,112 @@ def _normalizar_metas(
         saida.append(
             MetaBimestreItem(
                 id=str(item.get("id") or f"m{idx}"),
-                titulo=titulo[:140],
+                titulo=_truncar_em_palavra(titulo, 140),
                 status=st,  # type: ignore[arg-type]
             )
         )
     if saida:
         return saida[:5]
-    if pei_gerado:
-        return [
-            MetaBimestreItem(id="m1", titulo="Consolidar rotina visual nas atividades", status="a_iniciar"),
-            MetaBimestreItem(id="m2", titulo="Ampliar autonomia em tarefas curtas", status="a_iniciar"),
-            MetaBimestreItem(id="m3", titulo=f"Participar das adaptações ({neurodivergencia or 'DUA'})", status="a_iniciar"),
-        ]
     return []
 
 
-def _avaliar_indicadores_e_metas_deterministico(
-    perfil_texto: str,
-    historico_conversas: str,
-    contexto_pei: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    texto = f"{perfil_texto}\n{historico_conversas}\n{contexto_pei}".lower()
-    niveis = {"autonomia": 3, "foco": 2, "regulacao": 3, "engajamento": 3}
-
-    if any(k in texto for k in ("sozinho", "autonomia", "fez rápido", "fez rapido", "conseguiu")):
-        niveis["autonomia"] = 4
-    elif any(k in texto for k in ("apoio individual", "precisa de apoio", "travou")):
-        niveis["autonomia"] = 2
-
-    if any(k in texto for k in ("focou", "sustentado", "manteve foco", "concentrou")):
-        niveis["foco"] = 4
-    elif any(k in texto for k in ("dispers", "distra", "fragmentad", "oscila")):
-        niveis["foco"] = 2
-
-    if any(k in texto for k in ("calmo", "estável", "estavel", "tranquilo")):
-        niveis["regulacao"] = 4
-    elif any(k in texto for k in ("agitado", "ansioso", "sensível", "sensivel", "sobrecarga")):
-        niveis["regulacao"] = 2
-
-    if any(k in texto for k in ("adorou", "gostou", "funcionou", "engaj", "participou", "evoluiu", "melhorou")):
-        niveis["engajamento"] = 4
-    elif any(k in texto for k in ("rejeitou", "recusou", "não funcionou", "nao funcionou")):
-        niveis["engajamento"] = 2
-
-    indicadores = [{**base, "nivel": niveis[base["id"]]} for base in _INDICADORES_BASE]
-    sem_conversas = not (historico_conversas or "").strip()
-    metas = [
-        {
-            "id": "m1",
-            "titulo": "Manter foco em atividades divididas em blocos curtos",
-            "status": "a_iniciar" if sem_conversas else ("atingida" if niveis["foco"] >= 4 else "em_progresso"),
-        },
-        {
-            "id": "m2",
-            "titulo": "Realizar tarefas com apoio visual e pistas graduais",
-            "status": "a_iniciar" if sem_conversas else ("em_progresso" if niveis["autonomia"] >= 3 else "a_iniciar"),
-        },
-        {
-            "id": "m3",
-            "titulo": "Engajar nas propostas adaptadas com regulação emocional",
-            "status": "a_iniciar" if sem_conversas else ("atingida" if niveis["engajamento"] >= 4 and niveis["regulacao"] >= 4 else "em_progresso"),
-        },
-    ]
-    return indicadores, metas
+_STOPWORDS_META = {
+    "para",
+    "com",
+    "sem",
+    "nas",
+    "nos",
+    "das",
+    "dos",
+    "uma",
+    "que",
+    "por",
+    "como",
+    "mais",
+    "suas",
+    "seus",
+    "ele",
+    "ela",
+    "durante",
+    "propostas",
+}
 
 
-async def _gerar_indicadores_e_metas_ia(
-    aluno: AlunoDB,
-    perfil_texto: str,
-    historico_conversas: str = "",
-    contexto_pei: str = "",
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Gera indicadores de desenvolvimento (1..5) e metas do bimestre a partir da memória consolidada."""
-    cfg = get_settings()
-    if (cfg.LLM_PROVIDER or "").strip().lower() == "mock":
-        return _avaliar_indicadores_e_metas_deterministico(
-            perfil_texto, historico_conversas, contexto_pei
-        )
-
-    sem_conversas = not (historico_conversas or "").strip()
-    regra_status_metas = (
-        '- Como ainda não há conversas de acompanhamento, "status" de TODAS as metas deve ser obrigatoriamente "a_iniciar".'
-        if sem_conversas
-        else '- "status" das metas deve ser exatamente "em_progresso", "a_iniciar" ou "atingida".'
+def _normalizar_texto_busca(texto: str) -> str:
+    """Remove acentos e pontuação para comparação de termos de metas."""
+    sem_acento = "".join(
+        c
+        for c in unicodedata.normalize("NFD", (texto or "").lower())
+        if unicodedata.category(c) != "Mn"
     )
-    prompt = f"""Com base exclusivamente na memória consolidada do aluno, no PEI e nas conversas recentes com o professor, avalie os 4 indicadores de desenvolvimento e as 3 metas do bimestre.
-Responda APENAS com um JSON válido, sem markdown e sem explicações extras, no formato exato:
-{{
-  "indicadores_desenvolvimento": [
-    {{"id": "autonomia", "nivel": 3}},
-    {{"id": "foco", "nivel": 2}},
-    {{"id": "regulacao", "nivel": 4}},
-    {{"id": "engajamento", "nivel": 4}}
-  ],
-  "metas_bimestre": [
-    {{"id": "m1", "titulo": "<meta pedagógica concreta 1>", "status": "a_iniciar"}},
-    {{"id": "m2", "titulo": "<meta pedagógica concreta 2>", "status": "a_iniciar"}},
-    {{"id": "m3", "titulo": "<meta pedagógica concreta 3>", "status": "a_iniciar"}}
-  ]
-}}
-Regras:
-- "nivel" deve ser inteiro de 1 a 5 (1=muito baixo/precisa de muito apoio, 3=intermediário/com pistas, 5=alto/autônomo).
-- Redija 3 metas pedagógicas reais e específicas com base no PEI e na neurodivergência do estudante. PROIBIDO usar placeholders como "Título curto da meta" ou "<meta...>".
-{regra_status_metas}
-- Neurodivergência: {aluno.neurodiv_aluno}
-- Memória consolidada (Perfil IA):
-{perfil_texto[:2500]}
-- Conversas recentes:
-{historico_conversas[:1500] or 'Sem novas conversas'}
-"""
-    try:
-        bruto = await gerar_resposta_async(
-            prompt=prompt,
-            fontes_referencia=[],
-            aplicar_guardrails=False,
-        )
-        limpo = re.sub(r"^```(?:json)?\s*|\s*```$", "", (bruto or "").strip(), flags=re.I)
-        match = re.search(r"\{.*\}", limpo, flags=re.S)
-        dados = json.loads(match.group(0) if match else limpo)
-        inds = [
-            item.model_dump()
-            for item in _normalizar_indicadores(dados.get("indicadores_desenvolvimento"))
-        ]
-        metas = [
-            item.model_dump()
-            for item in _normalizar_metas(
-                dados.get("metas_bimestre"), aluno.neurodiv_aluno, True
-            )
-        ]
-        tem_placeholder = any(
-            "titulo curto da meta" in m.get("titulo", "").lower().replace("í", "i")
-            or "<meta" in m.get("titulo", "").lower()
-            for m in metas
-        )
-        if sem_conversas:
-            for m in metas:
-                m["status"] = "a_iniciar"
-        if inds and metas and not tem_placeholder:
-            return inds, metas
-    except Exception:
-        pass
+    return re.sub(r"[^a-z0-9\s]", " ", sem_acento)
 
-    return _avaliar_indicadores_e_metas_deterministico(
-        perfil_texto, historico_conversas, contexto_pei
-    )
+
+def aplicar_feedback_meta_concluida(
+    metas: Optional[list[dict[str, Any]]],
+    mensagem: str,
+    contexto_conversa: str = "",
+) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Marca como "atingida" a meta à qual o professor se refere, sem tocar nas demais.
+
+    A identificação segue três níveis: referência explícita ("meta 2"), termos do
+    título presentes na mensagem/conversa recente e, por último, o caso em que
+    existe apenas uma meta em progresso. Negativas ("ainda não está completo")
+    nunca marcam a meta.
+    """
+    novas = [dict(m) for m in (metas or []) if isinstance(m, dict)]
+    if not novas:
+        return novas, None
+
+    msg_norm = _normalizar_texto_busca(mensagem)
+    if not msg_norm.strip():
+        return novas, None
+    if any(_normalizar_texto_busca(neg) in msg_norm for neg in _NEGACOES_META_CONCLUIDA):
+        return novas, None
+    if not any(sinal in msg_norm for sinal in _SINAIS_CONCLUSAO_META):
+        return novas, None
+
+    # 1) Referência explícita: "meta 2", "meta nº 3", "m2".
+    ref = re.search(r"\bmeta\s*(?:n[o0°º]?\s*)?(\d)\b", msg_norm)
+    if not ref:
+        ref = re.search(r"\bm(\d)\b", msg_norm)
+    if ref:
+        alvo = f"m{int(ref.group(1))}"
+        for meta in novas:
+            if str(meta.get("id")) == alvo:
+                meta["status"] = "atingida"
+                return novas, alvo
+        return novas, None
+
+    # 2) Termos do título da meta presentes na mensagem + conversa recente.
+    texto_busca = f"{msg_norm} {_normalizar_texto_busca(contexto_conversa)}"
+    melhor_id: Optional[str] = None
+    melhor_score = 0
+    for meta in novas:
+        tokens = {
+            t
+            for t in _normalizar_texto_busca(str(meta.get("titulo") or "")).split()
+            if len(t) >= 4 and t not in _STOPWORDS_META
+        }
+        score = sum(
+            1 for t in tokens if re.search(rf"\b{re.escape(t[:6])}", texto_busca)
+        )
+        if score > melhor_score:
+            melhor_score = score
+            melhor_id = str(meta.get("id"))
+    if melhor_id and melhor_score >= 2:
+        for meta in novas:
+            if str(meta.get("id")) == melhor_id:
+                meta["status"] = "atingida"
+                return novas, melhor_id
+
+    # 3) Feedback genérico quando há somente uma meta em progresso.
+    em_progresso = [m for m in novas if str(m.get("status")) == "em_progresso"]
+    if len(em_progresso) == 1:
+        em_progresso[0]["status"] = "atingida"
+        return novas, str(em_progresso[0].get("id"))
+
+    return novas, None
 
 
 async def gerar_contexto_sintetizado_aluno(
@@ -780,23 +799,21 @@ Estruture o texto abordando tudo o que for relevante para que a IA lembre em fut
 3. O que Faz Rápido, Facilidades e Pontos Fortes
 4. Histórico de Respostas, Feedbacks Práticos de Sala de Aula e Evolução Observada
 
+Planejamento descreve intenções. Identifique estratégias como propostas e só descreva resultados relatados pelo docente.
 REGRAS DE FORMATAÇÃO: Escreva em texto puro, sem Markdown (NÃO use **negrito**, *itálico*, ### títulos ou --- separadores). Use apenas parágrafos simples ou tópicos com '• '.
 """
 
     perfil_texto = await gerar_resposta_async(
-        prompt=prompt,
+        prompt=prompt.replace(nome_limpo, "estudante") if nome_limpo else prompt,
+        contexto_rag=_montar_contexto_rag_documentos(fontes),
         fontes_referencia=fontes,
         aplicar_guardrails=False,
     )
     perfil_texto = _limpar_markdown_perfil(perfil_texto)
     perfil_texto, _ = sanitizar_dados_sensiveis(perfil_texto)
 
-    indicadores, metas = await _gerar_indicadores_e_metas_ia(
-        aluno=aluno,
-        perfil_texto=perfil_texto,
-        historico_conversas=historico_limpo,
-        contexto_pei=contexto_pei_limpo,
-    )
+    indicadores = [item.model_dump() for item in _normalizar_indicadores(aluno.indicadores_desenvolvimento)]
+    metas = [item.model_dump() for item in _normalizar_metas(aluno.metas_bimestre)]
 
     sincronizado = False
     if sincronizar_db:

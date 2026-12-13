@@ -1,0 +1,154 @@
+{
+  "curriculo-paulista-ef.pdf": {
+    "titulo": "Currículo Paulista — Educação Infantil e Ensino Fundamental",
+    "autor": "Secretaria da Educação do Estado de São Paulo e UNDIME-SP",
+    "categoria": "Currículo Paulista",
+    "citacao_padrao": "SÃO PAULO. Currículo Paulista: etapas da Educação Infantil e do Ensino Fundamental. 2019.",
+    "url": "https://efapesp.educacao.sp.gov.br/curriculopaulista/wp-content/uploads/2023/02/Curriculo_Paulista-etapas-Educa%C3%A7%C3%A3o-Infantil-e-Ensino-Fundamental-ISBN.pdf",
+    "sha256": "f66612bba5f7a5e282a05bdcdfaad9761f34a2097b701f02b55321f1d9ffb500",
+    "fichas": [
+      {
+        "id": "EF01MA01",
+        "pagina": 234,
+        "ano": 1,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 1º ano. Matemática. Habilidade EF01MA01. Explorar os usos dos números no cotidiano: indicar quantos há, uma posição numa fila ou um identificador."
+      },
+      {
+        "id": "EF02MA08",
+        "pagina": 238,
+        "ano": 2,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 2º ano. Matemática. Habilidade EF02MA08. Propor problemas em que se duplica ou triplica uma coleção, ou se encontra sua metade ou terça parte. A criança pode criar enunciados usando figuras ou peças."
+      },
+      {
+        "id": "EF03MA07",
+        "pagina": 240,
+        "ano": 3,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 3º ano. Matemática. Habilidade EF03MA07. Trabalhar a multiplicação por 2, 3, 4, 5 e 10 em problemas de grupos com quantidades iguais e de organização em linhas e colunas. A criança pode explicar o raciocínio com diferentes registros."
+      },
+      {
+        "id": "EF03MA04",
+        "pagina": 240,
+        "ano": 3,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 3º ano. Matemática. Habilidade EF03MA04. Usar a reta numérica para comparar a ordem dos números naturais e representar deslocamentos ligados à adição e à subtração."
+      },
+      {
+        "id": "EF04MA07",
+        "pagina": 244,
+        "ano": 4,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 4º ano. Matemática. Habilidade EF04MA07. Investigar a divisão tanto como partilha quanto como formação de grupos. Experimentar estratégias pessoais e registrar cálculos para divisores de até dois algarismos."
+      },
+      {
+        "id": "EF05MA01",
+        "pagina": 247,
+        "ano": 5,
+        "componente": "Matemática",
+        "texto": "Currículo Paulista. 5º ano. Matemática. Habilidade EF05MA01. Ler, representar e colocar em ordem números naturais chegando pelo menos às centenas de milhar, explicando o valor de cada posição."
+      },
+      {
+        "id": "EF01LP09",
+        "pagina": 86,
+        "ano": 1,
+        "componente": "Língua Portuguesa",
+        "texto": "Currículo Paulista. 1º ano. Língua Portuguesa. Habilidade EF01LP09. Comparar como as palavras soam e identificar partes que se parecem ou se distinguem."
+      },
+      {
+        "id": "EF02LP28A",
+        "pagina": 96,
+        "ano": 2,
+        "componente": "Língua Portuguesa",
+        "texto": "Currículo Paulista. 2º ano. Língua Portuguesa. Habilidade EF02LP28A. Ler narrativas como contos e fábulas com autonomia crescente, acompanhando a construção de sentido."
+      },
+      {
+        "id": "EF03LP12",
+        "pagina": 101,
+        "ano": 3,
+        "componente": "Língua Portuguesa",
+        "texto": "Currículo Paulista. 3º ano. Língua Portuguesa. Habilidade EF03LP12. Ler cartas pessoais procurando compreender o que alguém quis expressar e para quem escreveu."
+      },
+      {
+        "id": "EF04LP15A",
+        "pagina": 109,
+        "ano": 4,
+        "componente": "Língua Portuguesa",
+        "texto": "Currículo Paulista. 4º ano. Língua Portuguesa. Habilidade EF04LP15A. Interpretar textos que circulam publicamente, como notícias, comentários e cartas de leitores."
+      },
+      {
+        "id": "EF05LP09",
+        "pagina": 113,
+        "ano": 5,
+        "componente": "Língua Portuguesa",
+        "texto": "Currículo Paulista. 5º ano. Língua Portuguesa. Habilidade EF05LP09. Ler textos de estudo, incluindo relatórios, resumos e mapas conceituais, para compreender como apresentam informações."
+      },
+      {
+        "id": "EF01CI01A",
+        "pagina": 279,
+        "ano": 1,
+        "componente": "Ciências",
+        "texto": "Currículo Paulista. 1º ano. Ciências. Habilidade EF01CI01A. Observar objetos da rotina, comparar suas características e identificar os materiais presentes."
+      },
+      {
+        "id": "EF02CI01",
+        "pagina": 280,
+        "ano": 2,
+        "componente": "Ciências",
+        "texto": "Currículo Paulista. 2º ano. Ciências. Habilidade EF02CI01. Investigar os materiais usados nos objetos do dia a dia e comparar seu uso com o de outros tempos."
+      },
+      {
+        "id": "EF03CI03A",
+        "pagina": 281,
+        "ano": 3,
+        "componente": "Ciências",
+        "texto": "Currículo Paulista. 3º ano. Ciências. Habilidade EF03CI03A. Relacionar hábitos cotidianos de cuidado com a audição e a visão às condições de som e iluminação do ambiente."
+      },
+      {
+        "id": "EF04CI04",
+        "pagina": 282,
+        "ano": 4,
+        "componente": "Ciências",
+        "texto": "Currículo Paulista. 4º ano. Ciências. Habilidade EF04CI04. Construir cadeias alimentares simples e explicar a posição dos organismos e o papel do Sol."
+      },
+      {
+        "id": "EF05CI02",
+        "pagina": 283,
+        "ano": 5,
+        "componente": "Ciências",
+        "texto": "Currículo Paulista. 5º ano. Ciências. Habilidade EF05CI02. Relacionar transformações entre os estados físicos da água às etapas do ciclo da água e às suas consequências."
+      }
+    ]
+  },
+  "wwc-compreensao-leitora.pdf": {
+    "titulo": "Improving Reading Comprehension in Kindergarten Through 3rd Grade",
+    "autor": "Timothy Shanahan et al. / Institute of Education Sciences",
+    "categoria": "Compreensão leitora nos anos iniciais",
+    "citacao_padrao": "SHANAHAN, T. et al. Improving Reading Comprehension in Kindergarten Through 3rd Grade. IES, 2010. NCEE 2010-4038.",
+    "url": "https://ies.ed.gov/ncee/WWC/Docs/PracticeGuide/readingcomp_pg_092810.pdf",
+    "sha256": "aac552fabdcb56006630441200f2fc4911a1fee3f330d64f06de8f7671691128",
+    "fichas": [
+      {
+        "id": "estrategias",
+        "pagina": 16,
+        "texto": "Compreensão leitora nos anos iniciais: o professor explicita uma estratégia de compreensão durante a leitura e orienta as crianças a experimentá-la ao construir sentidos."
+      },
+      {
+        "id": "estrutura",
+        "pagina": 24,
+        "texto": "Estrutura do texto e compreensão leitora: orientar a turma a perceber como uma narrativa organiza personagens e acontecimentos. Usar essa organização para recontar e compreender."
+      },
+      {
+        "id": "discussao",
+        "pagina": 31,
+        "texto": "Discussão de leitura: formular perguntas que exijam interpretar o texto e conectar ideias. Pedir que os alunos expliquem o raciocínio e escutem outras interpretações."
+      },
+      {
+        "id": "selecao",
+        "pagina": 38,
+        "texto": "Selecionar textos para leitura com uma finalidade clara. Considerar separadamente a dificuldade de reconhecer as palavras e a dificuldade de compreender as ideias ao escolher o material."
+      }
+    ]
+  }
+}

@@ -124,9 +124,12 @@ async def obter_aluno(
     token: Optional[str] = None,
     base_url: Optional[str] = None,
     timeout: float = 10.0,
+    pedagogico: bool = True,
 ) -> AlunoDB:
     """Busca os dados cadastrais, perfil_ia e status de PEI de um aluno na API-DB."""
     url = f"{_obter_base_url(base_url)}/Alunos/{int(id_aluno)}"
+    if pedagogico:
+        url += "?pedagogico=true"
     headers = _montar_headers(token)
 
     async with obter_cliente_http(timeout) as client:

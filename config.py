@@ -55,7 +55,6 @@ class Settings(BaseSettings):
     ENABLE_ANALYZER_AI: bool = False
     ANALYZER_MIN_SCORE: float = 70.0
     AI_ALLOWED_EMAILS: str = ""
-    JWT_SESSION_CACHE_TTL_SECONDS: int = 120
     SUPABASE_URL: str = ""
     SUPABASE_ASSETS_KEY: str = ""
     SUPABASE_SERVICE_KEY: str = ""

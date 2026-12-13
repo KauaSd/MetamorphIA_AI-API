@@ -70,16 +70,16 @@ class AnexoItem(BaseModel):
 
 class ChatRequest(BaseModel):
     id_prof: Optional[int] = None
-    mensagem: str = ""
+    mensagem: str = Field(default="", max_length=10000)
     conversa_id: Optional[str] = None
     historico: Optional[List[Dict[str, str]]] = None
     total_interacoes: Optional[int] = None
-    anexos: Optional[List[AnexoItem]] = None
+    anexos: Optional[List[AnexoItem]] = Field(default=None, max_length=5)
     gerar_arquivo_atividade: Optional[bool] = None
     modo_adaptacao: Optional[str] = None
     template_id: Optional[str] = None
     formato_saida: Optional[str] = "docx"
-    instrucoes_ia: Optional[str] = None
+    instrucoes_ia: Optional[str] = Field(default=None, max_length=3000)
     persistido_pelo_gateway: bool = False
     modo_teste_analisador: bool = False
     limiar_analisador: Optional[float] = Field(default=None, ge=0.0, le=100.0)
@@ -100,12 +100,13 @@ class AnaliseEntradaTeste(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    descartar_entrada: bool = False
     resposta: str
     conversa_id: str
     perfil_atualizado: Optional[str] = None
     indicadores_desenvolvimento: Optional[List["IndicadorDesenvolvimentoItem"]] = None
     metas_bimestre: Optional[List["MetaBimestreItem"]] = None
-    anexos: Optional[List[AnexoItem]] = None
+    anexos: Optional[List[AnexoItem]] = Field(default=None, max_length=5)
     atividade_id: Optional[str] = None
     arquivo_nome: Optional[str] = None
     documento_docx_base64: Optional[str] = None
@@ -122,7 +123,7 @@ class MensagemItem(BaseModel):
     role: str
     conteudo: str
     data: str
-    anexos: Optional[List[AnexoItem]] = None
+    anexos: Optional[List[AnexoItem]] = Field(default=None, max_length=5)
 
 
 class ConversaResumo(BaseModel):
@@ -213,7 +214,7 @@ class AlunoDashboardResponse(BaseModel):
     descricao_breve: Optional[str] = None
     pei_gerado: bool
     atividades_adaptadas: int
-    engajamento_percent: int
+    engajamento_percent: Optional[int]
     desempenho_por_area: Dict[str, int]
     historico_conversas: List[ConversaResumo]
     peis_por_disciplina: Optional[PeisPorDisciplinaResumo] = None

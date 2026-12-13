@@ -134,6 +134,8 @@ def extrair_texto_arquivo(
                 f"({len(conteudo_bytes)} bytes). Adapte a atividade visual/impressa "
                 f"com recursos multimodais e passo a passo acessível.]"
             )
+    except HTTPException:
+        raise
     except Exception:
         pass
 

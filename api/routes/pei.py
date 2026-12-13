@@ -6,6 +6,7 @@ import copy
 import glob
 import io
 import json
+import logging
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -30,9 +31,9 @@ from db_client import (
     obter_turma,
     salvar_pei_arquivo_db,
 )
-from guardrails import detectar_prompt_injection, sanitizar_dados_sensiveis
-from llm_client import gerar_resposta
-from memoria.queries import buscar_documentos_referencia
+from guardrails import ano_fora_do_fundamental_i, limite_pedagogico, detectar_prompt_injection, sanitizar_dados_sensiveis
+from llm_client import LLMIndisponivelError, gerar_resposta
+from memoria.queries import ano_inicial, buscar_documentos_referencia
 from memoria.student_vectors import dividir_texto_pei_em_chunks, indexar_contexto_aluno_pgvector
 from schemas import (
     IndicadorDesenvolvimentoItem,
@@ -51,27 +52,65 @@ from schemas import (
 
 router = APIRouter(tags=["pei"])
 
+logger = logging.getLogger(__name__)
+
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 PROMPT_SISTEMA_PEI = (
     "Você é um redator pedagógico especializado na elaboração do Plano Educacional Individualizado (PEI - "
     "Anexo IV da Resolução SEDUC nº 129/2025) seguindo rigorosamente o Roteiro MetamorphIA.\n\n"
+    "Restrinja o planejamento ao 1º–5º ano da turma. Não ensine programação ou cálculo avançado. "
     "REGRAS OBRIGATÓRIAS DE REDAÇÃO E FORMATAÇÃO DO PEI:\n"
     "1. NUNCA inclua citações de fontes, referências bibliográficas, '*Fonte base:...*', 'Fonte:', 'Referências:' "
     "ou menções a arquivos/documentos de apoio no texto do PEI.\n"
     "2. NUNCA use tabelas (proibido usar tabelas Markdown com '|', separadores '|---|' ou quadros tabulares).\n"
     "3. NUNCA use marcações Markdown cruas como '**negrito**', '*itálico*', '### títulos' ou blocos de código.\n"
     "4. NUNCA inclua saudações ('Olá, professor!'), conversas paralelas ou explicações fora do texto oficial do PEI.\n"
-    "5. Escreva em português claro, objetivo e profissional, usando apenas parágrafos corridos e, quando útil, "
-    "tópicos simples iniciados por '• '.\n"
+    "5. Escreva em TEXTO CORRIDO: parágrafos coesos, articulados e com frases completas. É PROIBIDO usar "
+    "tópicos, marcadores '•', '-', '*', numeração, listas ou títulos internos. Cada resposta geral deve ser "
+    "lida como uma redação única e fluida, não como uma colcha de retalhos de opções.\n"
     "6. NUNCA invente títulos fictícios de vídeos do YouTube, canais, livros, autores, jogos comerciais ou links/URLs; "
     "indique apenas formatos/tipos de recursos pedagógicos, critérios de acessibilidade e termos de busca.\n"
     "7. Privacidade LGPD: jamais inclua CPF, RG, telefone ou documentos civis.\n"
     "8. Coesão e foco nas respostas do professor: use as respostas enviadas pelo professor como eixo central do PEI, "
     "integrando-as de forma coesa. Você pode complementar com estratégias ou orientações pedagógicas que NÃO foram "
     "mencionadas explicitamente, desde que sejam diretamente alinhadas e centralizadas no que o professor pediu e "
-    "escolheu — sem fugir do direcionamento dele nem despejar opções genéricas desconexas."
+    "escolheu — sem fugir do direcionamento dele nem despejar opções genéricas desconexas.\n"
+    "9. O norteamento de redação fornecido é INTERNO e serve apenas para orientar a organização das ideias e "
+    "garantir que os aspectos necessários sejam contemplados. NUNCA o reproduza como lista, nunca copie os tópicos "
+    "literalmente e nunca mencione ao professor que existe um norteamento."
 )
+
+
+def _normalizar_texto_corrido_pei(texto: str) -> str:
+    """Converte eventuais listas/tópicos da IA em parágrafos corridos do PEI."""
+    limpo = _limpar_texto_resposta_pei(texto)
+    if not limpo:
+        return ""
+
+    paragrafos: list[str] = []
+    atual: list[str] = []
+    for linha in limpo.splitlines():
+        ln = linha.strip()
+        if not ln:
+            if atual:
+                paragrafos.append(" ".join(atual))
+                atual = []
+            continue
+        # Remove marcadores de lista, numeração e títulos residuais no início da linha.
+        ln = re.sub(
+            r"^(?:[•·▪◦●*-]|\d+[.)]|[a-zA-Z][.)])\s*", "", ln
+        ).strip()
+        ln = re.sub(r"^#{1,6}\s*", "", ln).strip()
+        if not ln:
+            continue
+        atual.append(ln)
+    if atual:
+        paragrafos.append(" ".join(atual))
+
+    resultado = "\n\n".join(p for p in paragrafos if p)
+    resultado = re.sub(r"[ \t]+", " ", resultado).strip()
+    return resultado
 
 
 def _limpar_texto_resposta_pei(texto: str) -> str:
@@ -169,6 +208,32 @@ NORTEAMENTO_VERMELHO_PERGUNTAS_GERAIS: dict[int, str] = {
     ),
 }
 
+# Norteamento estrutural derivado dos tópicos vermelhos do PEI_IA.
+# Serve para orientar COMO redigir cada seção, sem entregar à IA um banco de
+# opções que ela possa copiar e acrescentar itens não escolhidos pelo professor.
+NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS: dict[int, str] = {
+    1: (
+        "Organize a resposta mostrando o conteúdo previsto do Currículo Paulista para o ano/série e "
+        "bimestre: o que o estudante já consegue fazer, o que ainda está em desenvolvimento ou só "
+        "realiza com ajuda, quais ajustes são necessários e como eles serão feitos, sem retirar o "
+        "conteúdo curricular."
+    ),
+    2: (
+        "Organize a resposta articulando as estratégias, intervenções pedagógicas e recursos de "
+        "acessibilidade escolhidos, à luz dos princípios do Desenho Universal para a Aprendizagem "
+        "(engajamento, representação e expressão), de modo que o estudante acesse, participe e aprenda."
+    ),
+    3: (
+        "Organize a resposta explicando os instrumentos de avaliação escolhidos, como eles acompanham "
+        "o progresso individual do estudante e como respeitam seu ritmo e suas formas de expressão."
+    ),
+    4: (
+        "Organize a resposta indicando os recursos e atividades escolhidos para apoiar, complementar ou "
+        "suplementar o aprendizado no componente curricular, considerando as potencialidades, "
+        "especificidades e o ritmo do estudante."
+    ),
+}
+
 
 def _localizar_modelo_docx() -> Path:
     raiz = Path(__file__).resolve().parents[2]
@@ -243,7 +308,7 @@ def _opcoes_padrao_contextualizadas(
     periodo_bimestre: int,
 ) -> tuple[str, dict[str, list[str]]]:
     conteudo_previsto = (
-        f"Currículo Paulista ({ano_escolar} - {periodo_bimestre}º Bimestre - {componente_curricular}): "
+        f"Proposta a conferir com o currículo da turma ({ano_escolar}, {periodo_bimestre}º bimestre, {componente_curricular}): "
         f"desenvolvimento das habilidades estruturantes do bimestre em {componente_curricular}, "
         f"priorizando compreensão conceitual, resolução de situações-problema práticas, leitura e "
         f"interpretação multimodal alinhadas à turma regular de {nome_aluno}."
@@ -251,10 +316,10 @@ def _opcoes_padrao_contextualizadas(
 
     opcoes_por_sub: dict[str, list[str]] = {
         "1.1": [
-            f"Habilidades consolidadas: {nome_aluno} resolve situações-problema de {componente_curricular} compatíveis com o {ano_escolar} com autonomia e bom raciocínio lógico.",
-            f"Aprofundamento por interesse: demonstra facilidade em reconhecer padrões e engaja-se com maior profundidade quando {componente_curricular} se conecta a temas de seu interesse.",
-            f"Em desenvolvimento: participa das tarefas de {componente_curricular} quando organizadas em etapas claras e sequenciais.",
-            f"Com mediação pontual: realiza registros e atividades de {componente_curricular} com enunciados objetivos e exemplos estruturados.",
+            "Habilidades consolidadas: registrar uma habilidade observada e um exemplo de atividade realizada com autonomia.",
+            "Descrever uma tarefa em que houve interesse e indicar como o estudante participou.",
+            "Registrar o apoio utilizado e o que o estudante realizou com esse apoio.",
+            "Ainda não há observação registrada para esta habilidade.",
         ],
         "1.2": [
             f"Organizar os enunciados de {componente_curricular} de forma objetiva e dividir as tarefas do {periodo_bimestre}º bimestre em etapas sequenciais claras.",
@@ -303,6 +368,20 @@ def _opcoes_padrao_contextualizadas(
     return conteudo_previsto, opcoes_por_sub
 
 
+def _buscar_habilidades_curriculares(componente: str, serie: str, contexto: str) -> list[dict[str, Any]]:
+    numero = ano_inicial(serie)
+    if not numero:
+        return []
+    return buscar_documentos_referencia(
+        query=f"{componente} {serie} {contexto[:500]}",
+        n_results=2,
+        filtro={"$and": [
+            {"source": "curriculo-paulista-ef.pdf"}, {"ano": numero},
+            {"componente": _normalizar_nome_componente(componente)},
+        ]},
+    )
+
+
 def gerar_roteiro_pei_inicial(
     id_aluno: int,
     nome_aluno: str,
@@ -340,10 +419,7 @@ def gerar_roteiro_pei_inicial(
 
     settings = get_settings()
     if settings.LLM_PROVIDER.lower() != "mock":
-        trechos_curriculo = buscar_documentos_referencia(
-            query=f"Currículo Paulista {componente_curricular} {ano_escolar} {periodo_bimestre}º bimestre habilidades",
-            n_results=2,
-        )
+        trechos_curriculo = _buscar_habilidades_curriculares(componente_curricular, ano_escolar, contexto_limpo)
         bloco_curriculo = "\n".join(
             f"- [{t.get('titulo', 'Currículo Paulista')}]: {t.get('texto', '')[:700]}"
             for t in trechos_curriculo
@@ -352,18 +428,19 @@ def gerar_roteiro_pei_inicial(
         secao_curriculo = (
             f"\nTRECHOS DO CURRÍCULO PAULISTA RECUPERADOS PARA {ano_escolar} / {componente_curricular}:\n{bloco_curriculo}\n"
             if bloco_curriculo
-            else ""
+            else "Sem trecho curricular recuperado. Indique que o professor deve informar a habilidade da turma. Não atribua conteúdo específico ao Currículo Paulista."
         )
         prompt_opcoes = (
             f"Você está gerando as opções de resposta para o formulário inicial do PEI (Roteiro MetamorphIA).\n"
-            f"Estudante: {nome_aluno} | Neurodivergência: {neurodivergencia}\n"
+            f"Estudante: identidade omitida | Neurodivergência: {neurodivergencia}\n"
             f"Contexto do estudante (descrição feita pelo professor): {contexto_limpo}\n"
             f"Componente Curricular: {componente_curricular} | Série/Ano: {ano_escolar} | Bimestre: {periodo_bimestre}º\n"
             f"{secao_curriculo}\n"
+            "As habilidades recuperadas são anuais. Confirme com o professor a seleção para o bimestre.\n"
             f"Para cada subpergunta abaixo, gere EXATAMENTE 4 possíveis respostas curtas, práticas e ALTAMENTE PERSONALIZADAS para este estudante específico.\n"
             f"REGRAS DE PERSONALIZAÇÃO OBRIGATÓRIAS:\n"
             f"- Baseie TODAS as opções nos interesses, pontos fortes, ritmo de aprendizagem e dificuldades descritos no contexto do estudante, usando linguagem pedagógica profissional.\n"
-            f"- ADERÊNCIA ESTRITA À CONDIÇÃO REAL ({neurodivergencia}): NUNCA sugira adaptações de outra deficiência que o estudante NÃO possui (ex.: NÃO sugira 'alto contraste', 'fonte grande/ampliada' ou 'Braille' para estudante com TEA/TDAH sem baixa visão; para TEA priorize previsibilidade, esquema visual passo a passo, instruções objetivas e redução de sobrecarga).\n"
+            "- Priorize barreiras, potencialidades e apoios efetivamente observados. O diagnóstico isolado não define uma estratégia. Inclua aprofundamento quando o perfil pedir. Se faltarem observações, peça exemplos.\n"
             f"- SÉRIE/ANO REAL: Use EXCLUSIVAMENTE a série/ano '{ano_escolar}' informada acima. PROIBIDO inventar '1º ano' ou outra série diferente.\n"
             f"- RITMO E INTERESSES: Incorpore explicitamente o ritmo de aprendizagem (atividades curtas, em etapas graduais e com rotina previsível) e os interesses do estudante (ex.: se houver interesse em Física, Ciências ou lógica, inclua simuladores como PhET ou experimentos simples com medidas ligados a {componente_curricular}).\n"
             f"- PROIBIDO copiar ou repetir literalmente frases ou palavras brutas escritas pelo professor na descrição inicial (nunca cole o texto do professor entre parênteses).\n"
@@ -386,27 +463,110 @@ def gerar_roteiro_pei_inicial(
                 prompt=prompt_opcoes,
                 aplicar_guardrails=False,
                 system_prompt=PROMPT_SISTEMA_PEI,
+                max_tokens=8192,
+                json_mode=True,
+                reasoning_effort="low",
             )
-            inicio = resposta_llm.find("{")
-            fim = resposta_llm.rfind("}")
-            if inicio != -1 and fim != -1 and fim > inicio:
-                dados_json = json.loads(resposta_llm[inicio : fim + 1])
-                if isinstance(dados_json.get("conteudo_previsto"), str) and dados_json["conteudo_previsto"].strip():
-                    conteudo_previsto = _limpar_texto_resposta_pei(dados_json["conteudo_previsto"])
-                subs_json = dados_json.get("subperguntas", {})
-                if isinstance(subs_json, dict):
-                    for k in list(opcoes_por_sub.keys()):
-                        lista_cand = subs_json.get(k)
-                        if isinstance(lista_cand, list):
-                            limpas = [
-                                _limpar_texto_resposta_pei(str(x))
-                                for x in lista_cand
-                                if _limpar_texto_resposta_pei(str(x))
-                            ]
-                            if len(limpas) >= 4:
-                                opcoes_por_sub[k] = limpas[:4]
-        except Exception:
-            pass
+        except LLMIndisponivelError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "PEI inicial: falha ao gerar alternativas para o aluno %s: %s",
+                nome_aluno,
+                exc,
+            )
+            raise LLMIndisponivelError(
+                "A IA não conseguiu montar as alternativas do PEI. Tente novamente."
+            ) from exc
+
+        inicio = resposta_llm.find("{")
+        fim = resposta_llm.rfind("}")
+        if inicio == -1 or fim == -1 or fim <= inicio:
+            logger.error(
+                "PEI inicial: IA não retornou JSON para o aluno %s.", nome_aluno
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou as alternativas do PEI em formato válido. Tente novamente."
+            )
+
+        try:
+            dados_json = json.loads(resposta_llm[inicio : fim + 1])
+        except (TypeError, ValueError) as exc:
+            logger.error(
+                "PEI inicial: JSON inválido para o aluno %s: %s", nome_aluno, exc
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou as alternativas do PEI em formato válido. Tente novamente."
+            ) from exc
+
+        if not isinstance(dados_json, dict):
+            logger.error(
+                "PEI inicial: JSON retornado pela IA não é um objeto para o aluno %s.",
+                nome_aluno,
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou as alternativas do PEI em formato válido. Tente novamente."
+            )
+
+        conteudo_ia = dados_json.get("conteudo_previsto")
+        conteudo_limpo = (
+            _limpar_texto_resposta_pei(conteudo_ia)
+            if isinstance(conteudo_ia, str)
+            else ""
+        )
+        if not conteudo_limpo:
+            logger.error(
+                "PEI inicial: IA não retornou conteúdo previsto para o aluno %s.",
+                nome_aluno,
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou o conteúdo previsto do PEI. Tente novamente."
+            )
+        conteudo_previsto = (
+            conteudo_limpo if bloco_curriculo else
+            f"Informe a habilidade trabalhada pela turma em {componente_curricular} no {periodo_bimestre}º bimestre. "
+            "A busca não encontrou um trecho curricular para confirmar o conteúdo."
+        )
+
+        subs_json = dados_json.get("subperguntas")
+        if not isinstance(subs_json, dict):
+            logger.error(
+                "PEI inicial: IA não retornou 'subperguntas' para o aluno %s.",
+                nome_aluno,
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou as alternativas do PEI em formato válido. Tente novamente."
+            )
+
+        opcoes_ia: dict[str, list[str]] = {}
+        faltando: list[str] = []
+        for k in opcoes_por_sub.keys():
+            lista_cand = subs_json.get(k)
+            if not isinstance(lista_cand, list):
+                faltando.append(k)
+                continue
+            limpas = [
+                _limpar_texto_resposta_pei(str(x))
+                for x in lista_cand
+                if _limpar_texto_resposta_pei(str(x))
+            ]
+            if len(limpas) < 4:
+                faltando.append(k)
+                continue
+            opcoes_ia[k] = limpas[:4]
+
+        if faltando:
+            logger.error(
+                "PEI inicial: IA retornou alternativas incompletas %s para o aluno %s.",
+                faltando,
+                nome_aluno,
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou todas as alternativas do PEI "
+                f"(faltando: {', '.join(faltando)}). Tente novamente."
+            )
+
+        opcoes_por_sub = opcoes_ia
 
     perguntas_roteiro: list[PeiPerguntaGeralRoteiro] = [
         PeiPerguntaGeralRoteiro(
@@ -611,11 +771,13 @@ def gerar_respostas_gerais_pei(
 
     def _montar_fallback_secao(titulo: str, respostas_secao: list[str], complemento: str) -> str:
         if respostas_secao:
-            itens = "\n".join(f"• {r.lstrip('- ').strip()}" for r in respostas_secao)
-            return f"{titulo}\n{itens}"
-        if todos_dados_brutos:
-            return f"{titulo}\n• {complemento}"
-        return f"{titulo}\n• A definir com base no acompanhamento pedagógico do estudante."
+            itens = " ".join(r.lstrip("- ").strip() for r in respostas_secao)
+            texto = f"{titulo} {itens}"
+        elif todos_dados_brutos:
+            texto = f"{titulo} {complemento}"
+        else:
+            texto = f"{titulo} A definir com base no acompanhamento pedagógico do estudante."
+        return _normalizar_texto_corrido_pei(texto)
 
     respostas_padrao: dict[int, str] = {
         1: _montar_fallback_secao(
@@ -644,18 +806,26 @@ def gerar_respostas_gerais_pei(
     if settings.LLM_PROVIDER.lower() != "mock":
         prompt_geral = (
             f"Você está redigindo as 4 respostas finais do Plano Educacional Individualizado (PEI - Anexo IV Resolução SEDUC nº 129/2025).\n"
-            f"Estudante: {nome_aluno} | Idade: {idade_aluno or 'Não informada'} | Neurodivergência: {neurodivergencia}\n"
+            f"Estudante: identidade omitida | Idade: {idade_aluno or 'Não informada'} | Neurodivergência: {neurodivergencia}\n"
             f"Componente Curricular: {componente_curricular} | Ano: {ano_escolar} | Bimestre: {periodo_bimestre}º\n"
             f"Contexto do Estudante: {contexto_aluno}\n\n"
-            f"DIRETRIZ DE CENTRALIDADE E FIDELIDADE ESTRITA ÀS RESPOSTAS DO PROFESSOR:\n"
+            f"NORTEAMENTO INTERNO DE REDAÇÃO (guia para organizar o texto; NÃO copie, NÃO liste e NÃO mencione ao professor):\n"
+            f"Pergunta 1: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[1]}\n"
+            f"Pergunta 2: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[2]}\n"
+            f"Pergunta 3: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[3]}\n"
+            f"Pergunta 4: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[4]}\n\n"
+            f"ATENÇÃO: o norteamento acima orienta apenas COMO organizar e conectar as ideias. A matéria-prima concreta (habilidades, conteúdos, recursos, instrumentos e atividades) deve vir exclusivamente das respostas do professor e do contexto real do estudante. PROIBIDO acrescentar qualquer item que não tenha sido escolhido/digitado pelo professor.\n\n"
+            f"DIRETRIZ DE CENTRALIDADE NAS RESPOSTAS DO PROFESSOR:\n"
+            f"- O eixo central de cada resposta geral deve ser exatamente o que o professor selecionou/respondeu abaixo e o contexto real do estudante.\n"
             f"- Baseie cada resposta geral ESTRITAMENTE no que o professor selecionou/respondeu abaixo e no contexto real do estudante.\n"
-            f"- PROIBIDO inventar, acrescentar ou presumir habilidades, conteúdos, adaptações, recursos, instrumentos ou série/ano que NÃO foram escolhidos/digitados pelo professor (ex.: se o professor NÃO citou coordenação motora grossa, percepção espacial, linguagem corporal, alto contraste, fonte ampliada, abafadores/protetores auriculares, jogos, livros, planilha diária ou mediação em grupo, é PROIBIDO incluir esses itens).\n"
+            f"- PRESERVE OS TERMOS DO PROFESSOR: mantenha os nomes e expressões exatas citadas por ele (por exemplo, se escreveu 'papéis', use 'papéis'; se escreveu 'espaço calmo', use 'espaço calmo'), sem trocar por sinônimos genéricos. Cada item escolhido/digitado na seção deve aparecer no texto final.\n"
+            f"- PROIBIDO inventar, acrescentar ou presumir habilidades, conteúdos, adaptações, recursos, instrumentos ou série/ano que NÃO foram escolhidos/digitados pelo professor.\n"
             f"- FIDELIDADE À RESPOSTA LIVRE: preserve o sentido exato do que o professor digitou sem substituir por outra habilidade ou acrescentar exigências não citadas.\n"
             f"- SÉRIE/ANO E CONTEÚDOS: Use EXCLUSIVAMENTE a série/ano '{ano_escolar}' informada. PROIBIDO inventar '1º ano' ou listar conteúdos específicos (ex.: números de 0 a 20, adição/subtração) que não estejam nas respostas do professor ou nos trechos do Currículo Paulista recuperados para '{ano_escolar}'.\n"
             f"- SEÇÃO 1: Inclua explicitamente o que o estudante já consegue fazer (Pergunta 1.1) abrindo a resposta da Seção 1.\n"
             f"- NÃO fuja do que o professor pediu, NÃO contradiga escolhas dele (ex: se indicou que não usará algo) e NÃO despeje listas genéricas.\n"
             f"- Gere a resposta APENAS para cada uma das 4 Perguntas Gerais (NÃO repita as subperguntas como perguntas no texto final).\n"
-            f"- FORMATAÇÃO: escreva em texto corrido e tópicos simples ('• '). É PROIBIDO usar tabelas (Markdown ou quadros), marcações Markdown ('**', '###') e é PROIBIDO incluir citações de fonte ('*Fonte base:...*', 'Fonte:', 'Referências:').\n\n"
+            f"- FORMATAÇÃO: escreva em TEXTO CORRIDO, em parágrafos coesos, sem tópicos, sem '•', sem '-', sem numeração, sem listas e sem títulos internos. É PROIBIDO usar tabelas (Markdown ou quadros), marcações Markdown ('**', '###') e é PROIBIDO incluir citações de fonte ('*Fonte base:...*', 'Fonte:', 'Referências:').\n\n"
             f"Pergunta Geral 1: {PERGUNTAS_GERAIS_MODELO[1]}\n"
             f"Respostas do Professor (Seção 1):\n{dados_p1}\n\n"
             f"Pergunta Geral 2: {PERGUNTAS_GERAIS_MODELO[2]}\n"
@@ -664,28 +834,66 @@ def gerar_respostas_gerais_pei(
             f"Respostas do Professor (Seção 3):\n{dados_p3}\n\n"
             f"Pergunta Geral 4: {PERGUNTAS_GERAIS_MODELO[4]}\n"
             f"Respostas do Professor (Seção 4):\n{dados_p4}\n\n"
-            f"Retorne APENAS um JSON válido com as chaves '1', '2', '3' e '4', contendo o texto limpo (sem tabelas, sem Markdown e sem fontes) de cada resposta geral."
+            f"Retorne APENAS um JSON válido com as chaves '1', '2', '3' e '4', contendo o texto limpo (sem tabelas, sem Markdown e sem fontes) de cada resposta geral.\n"
+            f"OBRIGATÓRIO: gere as 4 seções. Se o professor não respondeu diretamente uma delas, redija mesmo assim um parágrafo curto e coerente com o contexto do estudante e com o norteamento, sem inventar itens específicos que ele não mencionou."
         )
-        try:
-            texto_ia = gerar_resposta(
-                prompt=prompt_geral,
-                contexto_rag=contexto_rag,
-                fontes_referencia=None,
-                aplicar_guardrails=False,
-                system_prompt=PROMPT_SISTEMA_PEI,
+        texto_ia = gerar_resposta(
+            prompt=prompt_geral,
+            contexto_rag=contexto_rag,
+            fontes_referencia=None,
+            aplicar_guardrails=False,
+            system_prompt=PROMPT_SISTEMA_PEI,
+            max_tokens=8192,
+            json_mode=True,
+            reasoning_effort="low",
+        )
+        ini = texto_ia.find("{")
+        fim = texto_ia.rfind("}")
+        if ini == -1 or fim == -1 or fim <= ini:
+            logger.error(
+                "PEI: a IA não retornou JSON para as respostas gerais (aluno=%s).",
+                nome_aluno,
             )
-            ini = texto_ia.find("{")
-            fim = texto_ia.rfind("}")
-            if ini != -1 and fim != -1 and fim > ini:
-                parsed = json.loads(texto_ia[ini : fim + 1])
-                for num in (1, 2, 3, 4):
-                    val = parsed.get(str(num)) or parsed.get(f"pergunta_{num}")
-                    if isinstance(val, str) and len(val.strip()) > 20:
-                        limpo = _limpar_texto_resposta_pei(sanitizar_dados_sensiveis(val.strip())[0])
-                        if len(limpo) > 20:
-                            respostas_padrao[num] = limpo
-        except Exception:
-            pass
+            raise LLMIndisponivelError(
+                "A IA não retornou as respostas do PEI em formato válido. Tente novamente."
+            )
+
+        try:
+            parsed = json.loads(texto_ia[ini : fim + 1])
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.error("PEI: JSON inválido retornado pela IA.", exc_info=True)
+            raise LLMIndisponivelError(
+                "A IA não retornou as respostas do PEI em formato válido. Tente novamente."
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            logger.error("PEI: JSON retornado pela IA não é um objeto.")
+            raise LLMIndisponivelError(
+                "A IA não retornou as respostas do PEI em formato válido. Tente novamente."
+            )
+
+        respostas_ia: dict[int, str] = {}
+        for num in (1, 2, 3, 4):
+            val = parsed.get(str(num)) or parsed.get(f"pergunta_{num}")
+            if isinstance(val, str) and len(val.strip()) > 20:
+                limpo = _normalizar_texto_corrido_pei(
+                    sanitizar_dados_sensiveis(val.strip())[0]
+                )
+                if len(limpo) > 20:
+                    respostas_ia[num] = limpo
+
+        faltando = [num for num in (1, 2, 3, 4) if num not in respostas_ia]
+        if faltando:
+            logger.error(
+                "PEI: IA retornou seções incompletas %s para o aluno %s.",
+                faltando,
+                nome_aluno,
+            )
+            raise LLMIndisponivelError(
+                "A IA não retornou todas as respostas do PEI. Tente novamente."
+            )
+
+        return respostas_ia
 
     return respostas_padrao
 
@@ -923,8 +1131,6 @@ async def _resolver_ano_escolar_turma(
     token: Optional[str],
 ) -> str:
     ano_limpo = (ano_informado or "").strip()
-    if ano_limpo and ano_limpo.lower() not in ("ensino fundamental", "string", "none", "null"):
-        return ano_limpo
     if getattr(aluno, "id_turma", None):
         try:
             turma = await obter_turma(int(aluno.id_turma), token=token)
@@ -954,11 +1160,18 @@ async def criar_pei_inicial(
     """
     validar_permissao_chat_usuario(usuario_autenticado)
     req = payload or PeiInicialRequest()
+    recusa = limite_pedagogico(f"{req.componente_curricular or ''} {req.descricao_aluno or ''}")
+    if recusa:
+        raise HTTPException(status_code=422, detail=recusa)
     token_jwt = usuario_autenticado.get("_raw_token")
     try:
         aluno = await obter_aluno(id_aluno, token=token_jwt)
     except Exception as exc:
         levantar_http_de_erro_db(exc, msg_nao_encontrado=f"Aluno {id_aluno} não encontrado na base de dados.")
+
+    ano_escolar_efetivo = await _resolver_ano_escolar_turma(aluno, req.ano_escolar, token_jwt)
+    if ano_fora_do_fundamental_i(ano_escolar_efetivo):
+        raise HTTPException(status_code=422, detail="O PEI atende turmas do 1º ao 5º ano.")
 
     desc_bruta = (req.descricao_aluno or "").strip()
     if desc_bruta.lower() in ("string", "none", "null"):
@@ -992,15 +1205,14 @@ async def criar_pei_inicial(
 
     nome_aluno_limpo, _ = sanitizar_dados_sensiveis(aluno.nome_aluno)
     neuro_limpa, _ = sanitizar_dados_sensiveis(aluno.neurodiv_aluno)
-    ano_escolar_efetivo = await _resolver_ano_escolar_turma(aluno, req.ano_escolar, token_jwt)
     componente_normalizado = _normalizar_nome_componente(req.componente_curricular)
 
     return await asyncio.to_thread(
         gerar_roteiro_pei_inicial,
         id_aluno=id_aluno,
-        nome_aluno=nome_aluno_limpo,
+        nome_aluno="estudante",
         neurodivergencia=neuro_limpa,
-        contexto_aluno=contexto_aluno,
+        contexto_aluno=contexto_aluno.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else contexto_aluno,
         componente_curricular=componente_normalizado,
         ano_escolar=ano_escolar_efetivo,
         periodo_bimestre=req.periodo_bimestre or 1,
@@ -1016,6 +1228,11 @@ async def _processar_criacao_pei(
     from api.routes.dashboard_aluno import gerar_contexto_sintetizado_aluno
 
     validar_permissao_chat_usuario(usuario_autenticado)
+    material = [payload.componente_curricular or "", payload.descricao_aluno or ""]
+    material.extend(f"{item.pergunta} {item.resposta}" for item in payload.respostas)
+    recusa = limite_pedagogico("\n".join(material))
+    if recusa:
+        raise HTTPException(status_code=422, detail=recusa)
     token_jwt = usuario_autenticado.get("_raw_token")
     try:
         aluno = await obter_aluno(id_aluno, token=token_jwt)
@@ -1030,13 +1247,14 @@ async def _processar_criacao_pei(
 
     componente, _ = sanitizar_dados_sensiveis(_normalizar_nome_componente(payload.componente_curricular))
     ano_escolar_efetivo = await _resolver_ano_escolar_turma(aluno, payload.ano_escolar, token_jwt)
+    if ano_fora_do_fundamental_i(ano_escolar_efetivo):
+        raise HTTPException(status_code=422, detail="O PEI atende turmas do 1º ao 5º ano.")
     ano_escolar, _ = sanitizar_dados_sensiveis(ano_escolar_efetivo)
     bimestre = payload.periodo_bimestre if payload.periodo_bimestre in (1, 2, 3, 4) else 1
 
     fontes_docs = await asyncio.to_thread(
-        buscar_documentos_referencia,
-        query=f"Currículo Paulista {componente} {ano_escolar} {bimestre}º bimestre habilidades PEI adaptações curriculares DUA",
-        n_results=3,
+        _buscar_habilidades_curriculares, componente, ano_escolar,
+        " ".join(item.resposta for item in payload.respostas),
     )
     textos_rag = "\n\n".join(f"[{f['titulo']}]: {f['texto']}" for f in fontes_docs)
 
@@ -1049,10 +1267,10 @@ async def _processar_criacao_pei(
 
     respostas_gerais_int = await asyncio.to_thread(
         gerar_respostas_gerais_pei,
-        nome_aluno=nome_aluno_limpo,
+        nome_aluno="estudante",
         idade_aluno=aluno.idade_aluno,
         neurodivergencia=neuro_limpa,
-        contexto_aluno=contexto_aluno,
+        contexto_aluno=contexto_aluno.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else contexto_aluno,
         respostas_subperguntas=payload.respostas,
         componente_curricular=componente,
         ano_escolar=ano_escolar,
