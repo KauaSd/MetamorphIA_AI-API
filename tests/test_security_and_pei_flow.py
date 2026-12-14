@@ -149,6 +149,12 @@ def apps_e_clientes():
     httpx.AsyncClient = orig_async_client
 
 
+@pytest.fixture(autouse=True)
+def janela_de_limites_por_cenario(apps_e_clientes):
+    # O transporte ASGI usa o mesmo endereço local para todos os cenários.
+    apps_e_clientes["db_security"].limiter.reset()
+
+
 async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
     ctx = apps_e_clientes
     id_aluno = ctx["id_aluno"]
@@ -422,6 +428,30 @@ async def test_escola_institucional_modo_professor_e_download_peis(apps_e_client
         )
         assert r_turma.status_code == 201, r_turma.text
         id_turma_nova = r_turma.json()["id_turma"]
+        from datetime import date
+        with db_database.Session(db_database.engine) as sess:
+            escola = sess.get(db_database.Escola, id_escola)
+            contrato = sess.get(db_database.Contrato, escola.fk_Contrato_id_cont)
+            fim = contrato.data_fim
+            contrato.data_fim = date.today() - timedelta(days=5)
+            sess.commit()
+            try:
+                url = f"http://localhost:8000/turma/{id_turma_nova}"
+                assert (await client.get(url, headers=h_adm)).status_code == 200
+                resposta = await client.put(url, headers=h_adm, json={"nome":"Teste", "disciplinas":["Arte"]})
+                assert resposta.status_code == 403, resposta.text
+                assert "renov" in resposta.text.lower()
+                assert (await client.delete(url, headers=h_adm)).status_code == 403
+                escola_url = f"http://localhost:8000/escolas/{id_escola}"
+                assert (await client.delete(escola_url, headers=h_adm)).status_code == 403
+                vinculo_url = f"{escola_url}/professores/{id_prof_novo}"
+                assert (await client.delete(vinculo_url, headers=h_adm)).status_code == 403
+                aluno_url = f"http://localhost:8000/Alunos/DeletaAluno/{ctx['id_aluno']}"
+                assert (await client.delete(aluno_url, headers=h_adm)).status_code == 403
+            finally:
+                contrato.data_fim = fim
+                sess.commit()
+
 
         r_al = await client.post(
             "http://localhost:8000/Alunos/RecebeAluno",
@@ -463,6 +493,18 @@ async def test_escola_institucional_modo_professor_e_download_peis(apps_e_client
             headers=h_prof,
         )
         assert r_pei_prof.status_code == 200, r_pei_prof.text
+
+        # Um PEI antigo de português não atende ao componente atual da turma.
+        pendente = await client.post(
+            f"http://localhost:8000/AI/chat/aluno/{id_al_novo}",
+            headers=h_prof, json={"mensagem": "Sugira uma atividade de matemática."})
+        assert pendente.status_code == 403
+        assert "Matemática" in pendente.text
+        matematica = await client.post(
+            f"http://localhost:8000/AI/pei/aluno/{id_al_novo}",
+            headers=h_prof, json={"componente_curricular": "Matemática",
+            "respostas": [{"pergunta":"Observação", "resposta":"Conta com blocos."}]})
+        matematica.raise_for_status()
 
         # 4. ADM alterna para modo professor -> bloqueado de criar turma/aluno e baixar PEIs em lote
         r_modo_prof = await client.post(
@@ -519,6 +561,48 @@ async def test_escola_institucional_modo_professor_e_download_peis(apps_e_client
         codigo_esc = r_cod.json()["codigo_convite"]
         assert codigo_esc.startswith("ESC-")
 
+        base = "http://localhost:8000"
+        cadastro = {"nomeProf": "Docente Solicitante", "emailprof": "pedido@example.org",
+                    "senhaProf": "Teste!Pedido2026"}
+        (await client.post(base + "/autenticar/cadastro", json=cadastro)).raise_for_status()
+        acesso = await client.post(base + "/autenticar/login", data={
+            "indentificador": cadastro["emailprof"], "senhaProf": cadastro["senhaProf"]})
+        solicitante = {"Authorization": "Bearer " + acesso.json()["access_token"]}
+        pedido = {"codigo_convite": codigo_esc.lower()}
+        for _ in range(2):
+            enviado = await client.post(base + "/escolas/solicitacoes", headers=solicitante, json=pedido)
+            assert enviado.status_code == 202, enviado.text
+        escolas = (await client.get(base + "/escolas", headers=solicitante)).json()
+        assert id_escola not in [e["id_escola"] for e in escolas]
+        fila = (await client.get(f"{base}/escolas/{id_escola}/convites", headers=h_adm_volta)).json()
+        pendentes = [i for i in fila if i["status"] == "solicitado"]
+        assert len(pendentes) == 1
+        assert pendentes[0]["email_convidado"] == cadastro["emailprof"]
+
+        consulta = f"{base}/escolas/{id_escola}/solicitacoes"
+        assert (await client.get(consulta, headers=solicitante)).status_code == 403
+        busca = await client.get(consulta, params={"busca": "Solicitante"}, headers=h_adm_volta)
+        busca.raise_for_status()
+        assert busca.json()["total"] == 1
+        assert busca.json()["itens"][0]["nome"] == "Docente Solicitante"
+        sem_resultado = await client.get(consulta, params={"busca": "inexistente"}, headers=h_adm_volta)
+        assert sem_resultado.json()["itens"] == []
+
+        def decisao(item):
+            return f"{base}/escolas/{id_escola}/solicitacoes/{item['id_convite']}"
+        url_pedido = decisao(pendentes[0])
+        aprovar = {"aprovar": True}
+        assert (await client.post(url_pedido, headers=solicitante, json=aprovar)).status_code == 403
+        recusado = await client.post(url_pedido, headers=h_adm_volta, json={"aprovar": False})
+        assert recusado.status_code == 200
+        assert (await client.post(url_pedido, headers=h_adm_volta, json=aprovar)).status_code == 409
+        (await client.post(base + "/escolas/solicitacoes", headers=solicitante, json=pedido)).raise_for_status()
+        fila = (await client.get(f"{base}/escolas/{id_escola}/convites", headers=h_adm_volta)).json()
+        novo = next(i for i in fila if i["status"] == "solicitado")
+        (await client.post(decisao(novo), headers=h_adm_volta, json=aprovar)).raise_for_status()
+        escolas = (await client.get(base + "/escolas", headers=solicitante)).json()
+        assert id_escola in [e["id_escola"] for e in escolas]
+
         r_conv = await client.post(
             f"http://localhost:8000/escolas/{id_escola}/convites",
             json={"email": "bruno@outra.com", "tags_areas": ["Matemática"]},
@@ -546,6 +630,20 @@ async def test_escola_institucional_modo_professor_e_download_peis(apps_e_client
             headers=h_bruno,
         )
         assert r_err.status_code == 400
+
+        with db_database.Session(db_database.engine) as sess:
+            escola = sess.get(db_database.Escola, id_escola)
+            contrato = sess.get(db_database.Contrato, escola.fk_Contrato_id_cont)
+            fim = contrato.data_fim
+            contrato.data_fim = date.today() - timedelta(days=5)
+            sess.commit()
+            try:
+                expirado = await client.post(f"{base}/escolas/convites/aceitar",
+                    json={"codigo_convite": codigo_esc}, headers=h_bruno)
+                assert expirado.status_code == 403
+            finally:
+                contrato.data_fim = fim
+                sess.commit()
 
         # Código correto aceita e vincula Bruno à escola
         r_ok = await client.post(
@@ -692,3 +790,308 @@ async def test_saude_distingue_acervo_vazio(apps_e_clientes):
     async with apps_e_clientes["client_cls"]() as client:
         r = await client.get("http://localhost:8001/health/deep")
         assert r.json()["chroma_documentos"] == "empty"
+
+
+async def test_contato_rede_envia_para_comercial(apps_e_clientes, monkeypatch):
+    from unittest.mock import MagicMock
+    from services.planos import settings
+
+    smtp = MagicMock()
+    monkeypatch.setattr("smtplib.SMTP", smtp)
+    monkeypatch.setattr(settings, "MAIL_USERNAME", "local@example.org")
+    monkeypatch.setattr(settings, "MAIL_PASSWORD", "local")
+    base = "http://localhost:8000"
+    async with apps_e_clientes["client_cls"]() as client:
+        contato = await client.post(base + "/escolas/contato-rede", json={"email":"rede@example.org"})
+        assert contato.status_code == 201
+        carta = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
+        assert carta["To"] == "metamorphialtda@gmail.com"
+        assert carta["Reply-To"] == "rede@example.org"
+        assert contato.json()["email_enviado"] is True
+        comum = {"Authorization": "Bearer " + apps_e_clientes["tok1"]}
+        assert (await client.get(base + "/admin/sistema/contatos", headers=comum)).status_code == 403
+
+
+@pytest.mark.parametrize(("plano", "meses", "valor"), [
+    ("pro", 1, 44.90), ("pro", 6, 242.46), ("pro", 12, 431.04),
+    ("institucional", 1, 199.90), ("institucional", 6, 1079.46), ("institucional", 12, 1919.04),
+])
+async def test_precos_checkout(apps_e_clientes, monkeypatch, plano, meses, valor):
+    from services.pagamentos import settings
+
+    monkeypatch.setattr(settings, "MP_ACCESS_TOKEN", "TEST-local")
+    def provedor(url, **kw):
+        assert kw["json"]["items"][0]["unit_price"] == valor
+        return httpx.Response(201, json={"id": "preferencia"}, request=httpx.Request("POST",url))
+    monkeypatch.setattr(httpx, "post", provedor)
+    async with apps_e_clientes["client_cls"]() as client:
+        r = await client.post("http://localhost:8000/pagamentos/checkout",
+            headers={"Authorization": "Bearer "+apps_e_clientes["tok1"]},
+            json={"nome_plano": plano, "documento_cont":"00000000000", "meses":meses})
+        r.raise_for_status()
+        assert r.json()["valor"] == valor
+
+
+async def test_extras_institucional_semestral(apps_e_clientes, monkeypatch):
+    from services.pagamentos import settings
+    monkeypatch.setattr(settings, "MP_ACCESS_TOKEN", "TEST-local")
+    monkeypatch.setattr(httpx,"post",lambda url,**kw: httpx.Response(
+        201,json={"id":"local"},request=httpx.Request("POST",url)))
+    async with apps_e_clientes["client_cls"]() as client:
+        r = await client.post("http://localhost:8000/pagamentos/checkout",
+            headers={"Authorization": "Bearer "+apps_e_clientes["tok1"]},
+            json={"nome_plano":"institucional", "documento_cont":"00000000000",
+                  "meses":6, "professores":7})
+        r.raise_for_status()
+        assert r.json()["valor"] == 1392.66
+        assert r.json()["professores"] == 7
+
+
+async def test_antecipacao_acumula_meses_sem_duplicar(apps_e_clientes, monkeypatch):
+    from services.pagamentos import settings
+    from datetime import date
+    from calendar import monthrange
+    monkeypatch.setattr(settings, "MP_ACCESS_TOKEN", "TEST-local")
+    monkeypatch.setattr(settings, "MP_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    def resposta(url, dados):
+        return httpx.Response(200,json=dados,request=httpx.Request("GET",url))
+    monkeypatch.setattr(httpx,"post",lambda url,**kw: resposta(url,{"id":"pref-local"}))
+    base = "http://localhost:8000/pagamentos"
+    headers = {"Authorization":"Bearer "+apps_e_clientes["tok1"]}
+    hoje = date.today()
+    async with apps_e_clientes["client_cls"]() as client:
+        for pid in [400,401]:
+            compra = (await client.post(base+"/checkout",headers=headers,json={
+                "nome_plano":"pro","meses":6,"documento_cont":"00000000000"})).json()
+            evento = {"id":pid,"external_reference":compra["external_reference"],
+                      "transaction_amount":242.46,"status":"approved","currency_id":"BRL"}
+            monkeypatch.setattr(httpx,"get",lambda url,**kw: resposta(url,evento))
+            for _ in range(2):
+                (await client.post(base+"/webhook/mercadopago",json={
+                    "type":"payment","data":{"id":pid}})).raise_for_status()
+            consulta = await client.get(base+"/"+str(compra["id_pgto"]),headers=headers)
+            consulta.raise_for_status()
+            mes = (hoje.month+5)%12+1
+            dia = min(hoje.day,monthrange(hoje.year+int(hoje.month>6),mes)[1])
+            esperado = date(hoje.year+int(hoje.month>6),mes,dia)
+            assert consulta.json()["data_fim"] == esperado.isoformat()
+            hoje = esperado
+
+
+async def test_assinatura_exige_pagamento_e_cancelamento_preserva_periodo(apps_e_clientes, monkeypatch):
+    from services.pagamentos import settings
+    monkeypatch.setattr(settings,"MP_ACCESS_TOKEN","TEST-local")
+    monkeypatch.setattr(settings,"MP_WEBHOOK_SECRET","")
+    monkeypatch.setattr(settings,"ENVIRONMENT","test")
+    monkeypatch.setattr(settings,"MP_SUCCESS_URL","https://example.org/retorno")
+    base = "http://localhost:8000/pagamentos"
+    def resposta(url, dados):
+        return httpx.Response(200, json=dados, request=httpx.Request("GET",url))
+    assinatura = {"id":"abc123","init_point":"https://example.org/assinar","status":"pending"}
+    def criar(url, **kw):
+        assert url.endswith("/preapproval")
+        payload = kw["json"]
+        assert payload["auto_recurring"]["frequency_type"] == "months"
+        assert payload["auto_recurring"]["transaction_amount"] == 44.90
+        assinatura["external_reference"] = payload["external_reference"]
+        return resposta(url,assinatura)
+    monkeypatch.setattr(httpx,"post",criar)
+    async with apps_e_clientes["client_cls"]() as client:
+        cadastro = {"nomeProf":"Assinante Teste","emailprof":"assinante@example.org","senhaProf":"Pagamento!Local2026"}
+        (await client.post("http://localhost:8000/autenticar/cadastro",json=cadastro)).raise_for_status()
+        login = await client.post("http://localhost:8000/autenticar/login",data={
+            "indentificador":cadastro["emailprof"],"senhaProf":cadastro["senhaProf"]})
+        headers = {"Authorization":"Bearer "+login.json()["access_token"]}
+        dados = {"nome_plano":"pro","documento_cont":"00000000000"}
+        inicio = await client.post(base+"/assinaturas",headers=headers,json=dados)
+        assert inicio.status_code==201, inicio.text
+        compra = inicio.json()
+        assert compra["status"] == "pendente"
+        assert (await client.post(base+"/assinaturas",headers=headers,json=dados)).status_code==409
+        assert (await client.post(base+"/checkout",headers=headers,json=dados)).status_code==409
+        url = base+"/"+str(compra["id_pgto"])
+        assert not (await client.get(url,headers=headers)).json()["permissoes_liberadas"]
+        assinatura["status"] = "authorized"
+        def consultar(url, **kw):
+            if "/preapproval/" in url:
+                return resposta(url, assinatura)
+            if "/authorized_payments/" in url:
+                return resposta(url, {"preapproval_id":"abc123","payment":{"id":url.split("/")[-1]}})
+            return resposta(url,{"id":url.split("/")[-1],"external_reference":compra["external_reference"],
+                                 "transaction_amount":44.90,"currency_id":"BRL","status":"approved"})
+        monkeypatch.setattr(httpx,"get",consultar)
+        async def notificar(tipo, identificador):
+            r = await client.post(base+"/webhook/mercadopago",json={"type":tipo,"data":{"id":identificador}})
+            r.raise_for_status()
+            return r.json()
+        await notificar("subscription_preapproval","abc123")
+        assert not (await client.get(url,headers=headers)).json()["permissoes_liberadas"]
+        await notificar("subscription_authorized_payment",9001)
+        primeiro = (await client.get(url,headers=headers)).json()
+        assert primeiro["permissoes_liberadas"]
+        await notificar("subscription_authorized_payment",9002)
+        segundo = (await client.get(url,headers=headers)).json()
+        assert segundo["data_fim"] > primeiro["data_fim"]
+        await notificar("subscription_authorized_payment",9002)
+        assert (await client.get(url,headers=headers)).json()["data_fim"] == segundo["data_fim"]
+        lista = await client.get(base+"/assinaturas", headers=headers)
+        lista.raise_for_status()
+        assert len(lista.json()) == 1
+        def cancelar(url, **kw):
+            assert url.endswith("/preapproval/abc123")
+            assert kw["json"]["status"] == "cancelled"
+            return resposta(url,{"status":"cancelled"})
+        monkeypatch.setattr(httpx,"put",cancelar)
+        cancelar_url = base + "/assinaturas/" + str(compra["id_contrato"]) + "/cancelar"
+        estranho = {"Authorization":"Bearer "+apps_e_clientes["tok1"]}
+        assert (await client.post(cancelar_url,headers=estranho)).status_code == 404
+        (await client.post(cancelar_url,headers=headers)).raise_for_status()
+        apos = (await client.get(url,headers=headers)).json()
+        assert apos["permissoes_liberadas"] and apos["data_fim"] == segundo["data_fim"]
+        assert (await client.get(base+"/assinaturas", headers=headers)).json() == []
+
+
+async def test_gratuito_escolhe_turmas_e_preserva_historico(apps_e_clientes):
+    ctx = apps_e_clientes
+    db = ctx["db_database"]
+    base = "http://localhost:8000"
+    async with ctx["client_cls"]() as client:
+        cadastro = {"nomeProf":"Docente Exemplo","emailprof":"limite@example.org","senhaProf":"Limite@Seguro2026"}
+        resposta = await client.post(base+"/autenticar/cadastro",json=cadastro)
+        resposta.raise_for_status()
+        login = await client.post(base+"/autenticar/login",data={
+            "indentificador":cadastro["emailprof"],"senhaProf":cadastro["senhaProf"]})
+        headers = {"Authorization":"Bearer "+login.json()["access_token"]}
+        perfil = (await client.get(base+"/autenticar/me",headers=headers)).json()
+        uid = perfil["id_usuario"]
+        escola = (await client.get(base+"/escolas",headers=headers)).json()[0]["id_escola"]
+        with db.Session(db.engine) as sess:
+            pro = sess.scalar(db.select(db.Plano).filter_by(nome_plano="pro"))
+            contrato = db.Contrato(fk_Plano_id_plano=pro.id_plano,status_contrato="ativo",
+                                   data_fim=datetime.now().date()-timedelta(days=10))
+            sess.add(contrato)
+            sess.flush()
+            sess.get(db.Escola,escola).fk_Contrato_id_cont=contrato.id_cont
+            sess.add(db.User_cont(fk_Usuario_id_usuario=uid,fk_Contrato_id_cont=contrato.id_cont,eh_pagador=True))
+            turmas = []
+            for letra in "ABC":
+                turma = db.Turma(nome_turma="3º "+letra,id_prof=uid,fk_Escola_id_escola=escola)
+                sess.add(turma)
+                sess.flush()
+                turmas.append(turma.id_turma)
+            aluno = db.Aluno(nome_aluno="Estudante",idade_aluno=8,neuro_aluno="Não informada",
+                             fk_Turma_id_turma=turmas[2],id_prof=uid)
+            sess.add(aluno)
+            sess.commit()
+            aid=aluno.id_aluno
+        url=base+"/planos/selecao"
+        estado=await client.get(url,headers=headers)
+        estado.raise_for_status()
+        assert estado.json()["obrigatoria"]
+        dados={"escolas":[escola],"turmas":turmas,"alunos":[]}
+        assert (await client.put(url,headers=headers,json=dados)).status_code==422
+        dados["turmas"]=turmas[:2]
+        (await client.put(url,headers=headers,json=dados)).raise_for_status()
+        assert (await client.get(base+f"/Alunos/{aid}",headers=headers)).status_code==200
+        assert (await client.patch(base+f"/Alunos/{aid}/descricao",headers=headers,
+                                  json={"desc_aluno":"Novo perfil"})).status_code==403
+        dados["turmas"]=turmas[1:]
+        assert (await client.put(url,headers=headers,json=dados)).status_code==409
+        assert (await client.put(base+f"/Alunos/{aid}",headers=headers,json={
+            "nome":"Outro","idade":8,"turma":turmas[2],"neurodivergencia":"Não informada"})).status_code==403
+        assert (await client.put(base+f"/turma/{turmas[2]}",headers=headers,json={
+            "nome":"Outro","disciplinas":["Ciências"]})).status_code==403
+        assert (await client.post(base+"/Alunos/RecebeAluno",headers=headers,json={
+            "nome":"Novo","idade":8,"turma":turmas[2],"neurodivergencia":"Não informada"})).status_code==403
+        assert (await client.get(base+"/autenticar/me",headers=headers)).json()["plano"]=="normal"
+
+
+async def test_institucional_plus_exclusivo_da_equipe(apps_e_clientes, monkeypatch):
+    from services.pagamentos import settings
+    monkeypatch.setattr(settings,"MP_ACCESS_TOKEN","")
+    headers = {"Authorization":"Bearer "+apps_e_clientes["tok1"]}
+    async with apps_e_clientes["client_cls"]() as client:
+        for rota in ["checkout","assinaturas"]:
+            r = await client.post("http://localhost:8000/pagamentos/"+rota, headers=headers,
+                json={"nome_plano":"institucional_plus","email_institucional":"rede@example.org",
+                      "documento_cont":"00000000000"})
+            assert r.status_code == 403
+
+
+@pytest.fixture
+def rede_teste(apps_e_clientes, request):
+    ctx = apps_e_clientes
+    db, seguranca = ctx["db_database"],ctx["db_security"]
+    with db.Session(db.engine) as sess:
+        gestor = db.Usuario(nome_usuario="Gestor Rede",email_usuario=f"diretor{request.node.name[:45]}@example.org",tipo_usuario="adm_institucional")
+        equipe = db.Usuario(nome_usuario="Equipe",email_usuario=f"equipe{request.node.name[:45]}@example.org",tipo_usuario="adm_sistema")
+        sess.add_all([gestor,equipe])
+        sess.flush()
+        plano=sess.scalar(db.select(db.Plano).filter_by(nome_plano="institucional_plus"))
+        contrato=db.Contrato(status_contrato="ativo",fk_Plano_id_plano=plano.id_plano,max_qtd_user=50)
+        sess.add(contrato)
+        sess.flush()
+        grupo=db.Grupo(nome_grupo="Rede Exemplo",fk_Usuario_id_usuario=gestor.id_usuario,fk_Contrato_id_cont=contrato.id_cont)
+        sess.add(grupo)
+        sess.flush()
+        sess.add(db.User_grupo(fk_Grupo_id_grupo=grupo.id_grupo,fk_Usuario_id_usuario=gestor.id_usuario,papel="adm"))
+        sess.add(db.Escola(nome_escola="Horizonte",fk_Grupo_id_grupo=grupo.id_grupo,fk_Contrato_id_cont=contrato.id_cont))
+        sess.commit()
+        def cabecalho(u):
+            return {"Authorization":"Bearer "+seguranca.criar_access_token(ctx["obter_claims"](sess,u),timedelta(minutes=30))}
+        return grupo.id_grupo,contrato.id_cont,cabecalho(gestor),cabecalho(equipe)
+
+
+async def test_rede_protege_conta_pessoal(apps_e_clientes, rede_teste):
+    grupo,_,gestor,equipe = rede_teste
+    url = f"http://localhost:8000/grupos/{grupo}/professores"
+    async with apps_e_clientes["client_cls"]() as client:
+        pedido={"email":"ana@escola.com"}
+        assert (await client.post(url,headers=gestor,json=pedido)).status_code == 403
+        assert (await client.post(url,headers=equipe,json=pedido)).status_code == 409
+
+
+async def test_importar_rede_modelo_previa_confirmacao(apps_e_clientes,rede_teste):
+    import openpyxl
+    grupo,_,gestor,equipe=rede_teste
+    base="http://localhost:8000/admin/sistema"
+    async with apps_e_clientes["client_cls"]() as client:
+        modelo=await client.get(base+"/modelo-professores",headers=equipe)
+        modelo.raise_for_status()
+        livro=openpyxl.load_workbook(io.BytesIO(modelo.content))
+        assert [c.value for c in livro.active[1]]==["Nome","E-mail","Escola","Disciplinas","Perfil"]
+        livro.active.append(["Ana Modelo","rede-teste@example.org","Horizonte","Ciências, Artes","Professor"])
+        conteudo=io.BytesIO()
+        livro.save(conteudo)
+        arquivos={"arquivo":("rede.xlsx",conteudo.getvalue())}
+        url=f"{base}/redes/{grupo}/importar"
+        assert (await client.post(url,headers=gestor,files=arquivos)).status_code==403
+        previa=await client.post(url,headers=equipe,files=arquivos)
+        previa.raise_for_status()
+        assert previa.json()["validos"]==1 and not previa.json()["confirmado"]
+        aplicado=await client.post(url+"?confirmar=true",headers=equipe,files=arquivos)
+        aplicado.raise_for_status()
+        assert aplicado.json()["confirmado"]
+        repetido=await client.post(url,headers=equipe,files=arquivos)
+        assert repetido.json()["validos"]==0 and repetido.json()["erros"]
+
+
+async def test_rede_vencida_bloqueia_sessao_e_reabre(apps_e_clientes, rede_teste):
+    from datetime import date
+    _,cid,gestor,equipe=rede_teste
+    db=apps_e_clientes["db_database"]
+    url="http://localhost:8000/autenticar/me"
+    async with apps_e_clientes["client_cls"]() as client:
+        assert (await client.get(url,headers=gestor)).status_code==200
+        with db.Session(db.engine) as s:
+            contrato=s.get(db.Contrato,cid)
+            contrato.data_fim=date.today()-timedelta(days=1)
+            s.commit()
+            bloqueio=await client.get(url,headers=gestor)
+            assert bloqueio.status_code==403
+            assert "renov" in bloqueio.json()["detail"].lower()
+            assert (await client.get(url,headers=equipe)).status_code==200
+            contrato.data_fim=date.today()+timedelta(days=30)
+            s.commit()
+            assert (await client.get(url,headers=gestor)).status_code==200

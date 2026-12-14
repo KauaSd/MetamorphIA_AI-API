@@ -252,6 +252,46 @@ async def test_disciplinas_peis_por_disciplina_e_indicadores(clientes_dashboard)
         assert dash["indicadores_desenvolvimento"] == []
         assert dash["metas_bimestre"] == []
 
+        # Trocar matérias deve recalcular o acesso usando a turma, sem apagar PEIs anteriores.
+        aluno_url = f"/Alunos/{id_aluno}"
+        turma_id = (await db_cli.get(aluno_url, headers=headers)).json()["id_turma"]
+
+        async def editar_materias(materias, faltantes):
+            alteracao = await db_cli.put(f"/turma/{turma_id}", headers=headers,
+                                         json={"nome":"3º Ano B", "disciplinas":materias})
+            alteracao.raise_for_status()
+            turma = (await db_cli.get(f"/turma/{turma_id}", headers=headers)).json()
+            assert turma["disciplinas"] == materias
+            perfil = (await db_cli.get(aluno_url, headers=headers)).json()
+            painel = (await db_cli.get(f"/AI/dashboard/aluno/{id_aluno}", headers=headers)).json()
+            resumo = painel["peis_por_disciplina"]
+            assert [d["disciplina"] for d in resumo["disciplinas"]] == materias
+            assert perfil["disciplinas_pendentes"] == resumo["pendentes"] == faltantes
+            assert perfil["todos_peis_concluidos"] == resumo["todos_concluidos"] == (not faltantes)
+
+        duplicadas = await db_cli.put(f"/turma/{turma_id}", headers=headers,
+            json={"nome":"3º Ano B", "disciplinas":["Ed. Física", "Educação Física", "Matemática", "Matematica"]})
+        duplicadas.raise_for_status()
+        assert duplicadas.json()["disciplinas"] == ["Ed. Física", "Matemática"]
+
+        perfil_atual = (await db_cli.get("/autenticar/me", headers=headers)).json()
+        await editar_materias(["Matemática", "Ciências"], ["Ciências"])
+        atribuicao = await db_cli.put(f"/turma/{turma_id}/professores", headers=headers, json={
+            "id_usuario":perfil_atual["id_usuario"], "disciplinas":["Matemática","Ciências"]})
+        atribuicao.raise_for_status()
+        await editar_materias(["Matemática"], [])
+        await editar_materias(["Matemática", "Geografia"], ["Geografia"])
+        bloqueado = await db_cli.post(f"/AI/chat/aluno/{id_aluno}", headers=headers,
+                                      json={"mensagem":"Como trabalhar com mapas?"})
+        assert bloqueado.status_code == 403
+        assert "Geografia" in bloqueado.text
+        await editar_materias(["Geografia"], ["Geografia"])
+        await editar_materias(["Matemática"], [])
+        liberado = await db_cli.post(f"/AI/chat/aluno/{id_aluno}", headers=headers,
+                                    json={"mensagem":"Como trabalhar com material concreto?"})
+        assert liberado.status_code == 200
+        await editar_materias(tags_prof, tags_prof[1:])
+
         # O chat é liberado após a conclusão dos PEIs de todas as disciplinas do docente.
         for componente in tags_prof:
             if componente != "Matemática":

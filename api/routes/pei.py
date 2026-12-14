@@ -382,6 +382,15 @@ def _buscar_habilidades_curriculares(componente: str, serie: str, contexto: str)
     )
 
 
+def _omitir_nome_pei(texto: str, nome: str) -> str:
+    partes = (nome or "").split()
+    if not partes or not texto:
+        return texto
+    completo = r"\s+".join(map(re.escape, partes))
+    padrao = rf"(?<!\w)(?:{completo}|{re.escape(partes[0])})(?!\w)"
+    return re.sub(padrao, "[estudante]", texto, flags=re.IGNORECASE)
+
+
 def gerar_roteiro_pei_inicial(
     id_aluno: int,
     nome_aluno: str,
@@ -460,7 +469,7 @@ def gerar_roteiro_pei_inicial(
         )
         try:
             resposta_llm = gerar_resposta(
-                prompt=prompt_opcoes,
+                prompt=_omitir_nome_pei(prompt_opcoes, nome_aluno),
                 aplicar_guardrails=False,
                 system_prompt=PROMPT_SISTEMA_PEI,
                 max_tokens=8192,
@@ -818,7 +827,7 @@ def gerar_respostas_gerais_pei(
             f"DIRETRIZ DE CENTRALIDADE NAS RESPOSTAS DO PROFESSOR:\n"
             f"- O eixo central de cada resposta geral deve ser exatamente o que o professor selecionou/respondeu abaixo e o contexto real do estudante.\n"
             f"- Baseie cada resposta geral ESTRITAMENTE no que o professor selecionou/respondeu abaixo e no contexto real do estudante.\n"
-            f"- PRESERVE OS TERMOS DO PROFESSOR: mantenha os nomes e expressões exatas citadas por ele (por exemplo, se escreveu 'papéis', use 'papéis'; se escreveu 'espaço calmo', use 'espaço calmo'), sem trocar por sinônimos genéricos. Cada item escolhido/digitado na seção deve aparecer no texto final.\n"
+            f"- PRESERVE OS TERMOS DO PROFESSOR: em cada seção identifique cada ação, o recurso concreto usado, o momento e o local indicados. Mantenha as palavras originais para cada recurso e intervenção, inclusive quando vários aparecem na mesma frase. Uma categoria ampla não substitui um material específico. Antes de devolver o texto, confira cada ação e seu recurso contra a resposta original e restaure termos omitidos. Não inclua esse processo de revisão no resultado.\n"
             f"- PROIBIDO inventar, acrescentar ou presumir habilidades, conteúdos, adaptações, recursos, instrumentos ou série/ano que NÃO foram escolhidos/digitados pelo professor.\n"
             f"- FIDELIDADE À RESPOSTA LIVRE: preserve o sentido exato do que o professor digitou sem substituir por outra habilidade ou acrescentar exigências não citadas.\n"
             f"- SÉRIE/ANO E CONTEÚDOS: Use EXCLUSIVAMENTE a série/ano '{ano_escolar}' informada. PROIBIDO inventar '1º ano' ou listar conteúdos específicos (ex.: números de 0 a 20, adição/subtração) que não estejam nas respostas do professor ou nos trechos do Currículo Paulista recuperados para '{ano_escolar}'.\n"
@@ -838,7 +847,7 @@ def gerar_respostas_gerais_pei(
             f"OBRIGATÓRIO: gere as 4 seções. Se o professor não respondeu diretamente uma delas, redija mesmo assim um parágrafo curto e coerente com o contexto do estudante e com o norteamento, sem inventar itens específicos que ele não mencionou."
         )
         texto_ia = gerar_resposta(
-            prompt=prompt_geral,
+            prompt=_omitir_nome_pei(prompt_geral, nome_aluno),
             contexto_rag=contexto_rag,
             fontes_referencia=None,
             aplicar_guardrails=False,
