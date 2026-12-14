@@ -52,7 +52,7 @@ from guardrails import (
     validar_escopo_pedagogico,
 )
 from config import get_settings
-from llm_client import gerar_resposta_async
+from llm_client import PROMPT_SISTEMA_METAMORPHIA, gerar_resposta_async
 from memoria.queries import buscar_documentos_referencia, montar_bloco_documentos_referencia as _montar_bloco_documentos_referencia
 from memoria.student_vectors import (
     buscar_contexto_vetorial_aluno,
@@ -786,7 +786,7 @@ async def post_chat(
     else:
         instrucao_continuidade = (
             "- Esta é a PRIMEIRA mensagem desta conversa.\n"
-            "- Dê uma breve saudação inicial calorosa e acolhedora ao professor e apresente propostas práticas, simples e criativas para a atividade do aluno, aproveitando a memória consolidada do estudante."
+            "- Comece pela necessidade concreta do professor. Cumprimente apenas se ele estiver cumprimentando."
         )
 
     nome_aluno_limpo, _ = sanitizar_dados_sensiveis(aluno.nome_aluno)
@@ -1112,16 +1112,8 @@ async def post_chat(
                 msg_segura, opcoes_pendentes_ids
             )
 
-    pediu_atividade_na_conversa = (
-        not anexos_recebidos
-        and not template_escolhido
-        and (
-            payload.modo_adaptacao == "template"
-            or _detectar_pedido_atividade_conversa(msg_segura)
-        )
-    )
-
-    if pediu_atividade_na_conversa:
+    # O catálogo é opcional. O pedido comum segue direto para a resposta contextual.
+    if payload.modo_adaptacao == "template" and not anexos_recebidos and not template_escolhido:
         opcoes_recomendadas = recomendar_templates_para_perfil(
             neurodivergencia=aluno.neurodiv_aluno,
             desc_aluno=perfil_contexto or desc_aluno_limpa,
@@ -1131,13 +1123,7 @@ async def post_chat(
             f"**{op['opcao']}. {op['nome']}** — {op['descricao']}"
             for op in opcoes_recomendadas
         )
-        resposta_escolha = (
-            f"Com certeza! Para criar a atividade adaptada para **{nome_aluno_limpo}** "
-            f"(*{aluno.neurodiv_aluno}*), selecionei as melhores abordagens considerando o perfil dele:\n\n"
-            f"{linhas_opcoes}\n\n"
-            f"Qual dessas opções você acha melhor usarmos para esta atividade? "
-            f"(Pode responder com o número da opção ou o nome do modelo!)"
-        )
+        resposta_escolha = f"Você pode usar estas abordagens na atividade:\n\n{linhas_opcoes}"
         _PEDIDOS_ATIVIDADE_PENDENTES[chave_pendente] = {
             "tema": msg_segura,
             "opcoes": opcoes_recomendadas,
@@ -1216,6 +1202,30 @@ async def post_chat(
         f"Diretrizes para a sua resposta:\n"
         f"1. Seja simpático, acolhedor e próximo, como um verdadeiro parceiro/professor assistente.\n"
         f"2. {instrucao_continuidade}\n"
+        "Não peça ao professor que escolha um modelo. Quando já houver contexto, proponha uma ação que ele possa experimentar agora. "
+        "Só faça uma pergunta curta se faltar uma informação indispensável. Não termine automaticamente com uma pergunta.\n"
+        "Converse como um colega experiente em educação inclusiva. Demonstre atenção retomando um detalhe útil "
+        "do relato, sem elogios automáticos, diminutivos ou promessas. Se houver uma dificuldade, explique uma hipótese "
+        "pedagógica com cautela e diferencie o que o docente observou daquilo que ainda precisa ser verificado. "
+        "Mostre por que a estratégia combina com este estudante e preserve o objetivo da turma. "
+        "Oriente o professor sobre um sinal observável durante a atividade e como ajustar a ajuda dependendo da resposta. "
+        "Para um caso complexo, desenvolva o raciocínio com exemplos em alguns parágrafos, sem transformar estas orientações "
+        "em seções obrigatórias ou repetir o mesmo roteiro. Não limite uma análise importante a uma dica superficial.\n"
+        "Ajuste a forma à dúvida. Uma dúvida pontual pode ser respondida em uma frase. Para explicar uma dinâmica, "
+        "mostre como iniciar e dê um exemplo concreto de fala ou gesto. Use passos curtos só quando a ordem importar. "
+        "Se pedirem alternativas, ofereça diferenças práticas sem exigir uma escolha. Se pedirem um ajuste, altere só aquele ponto.\n"
+        "Use os interesses, barreiras e formas de comunicação relatados, sem repetir o diagnóstico nem presumir habilidades. "
+        "Explique o motivo de uma adaptação junto da ação. Evite rótulos técnicos, preâmbulos, títulos fixos e emojis decorativos. "
+        "Separe as ideias com linhas em branco. Use negrito apenas para destacar uma ação importante. "
+        "Só use tabela se o professor pedir explicitamente.\n"
+        "Respeite rigorosamente os materiais disponíveis. Se o professor limita os recursos, cada passo deve ser "
+        "possível usando apenas o que ele tem, inclusive a preparação. Para uma mudança pontual de material, "
+        "responda em até três frases, sem repetir a análise. Para uma orientação inicial, prefira uma estratégia "
+        "bem explicada em 100 a 170 palavras, salvo pedido de aprofundamento. Comece pela ação, sem parafrasear o pedido. "
+        "Evite jargões, siglas e explicações clínicas especulativas. "
+        "Preserve a autonomia. Não proponha conduzir a mão, segurar ou tocar o estudante. Demonstre com seus próprios materiais. "
+        "Não use contato visual, direção do olhar ou quietude como medida de atenção ou aprendizagem. "
+        "Observe o desempenho diretamente ligado ao objetivo da aula, sem exigir fala ou visão para demonstrá-lo.\n"
         f"3. Autoralidade Pedagógica: Transforme as diretrizes e metodologias (DUA, WWC, etc.) em ideias pedagógicas autorais e originais criadas sob medida para o aluno, sem copiar trechos brutos dos documentos.\n"
         f"4. Citação Orgânica ou Linha Discreta: Cite a fonte de apoio (presente nos metadados) de forma orgânica no meio do texto (ex: 'baseado nas diretrizes do DUA 3.0 / CAST') ou em apenas 1 linha discreta em itálico no final: '*Fonte base: [nome da fonte]*', citando estritamente os materiais utilizados nesta resposta.\n"
         f"5. Fim do Rodapé Fixo: NUNCA adicione blocos fixos ou listas burocráticas de referências ao final da resposta.\n"
@@ -1304,7 +1314,31 @@ async def post_chat(
             f"Você pode clicar no arquivo anexado nesta mensagem para baixar e editar o que desejar."
         )
     else:
+        estilo = (
+            "\nNo chat, escreva como um colega de sala de aula. Não repita a pergunta e não cite "
+            "siglas ou teorias sem necessidade. Só atribua fontes se fornecidas. Evite inferir "
+            "causas clínicas. Priorize a observação do desempenho e a autonomia do estudante."
+        )
+        if eh_conversa_em_andamento and len(mensagem_base.split()) <= 14:
+            estilo += (
+                "\nSe a última mensagem traz uma dúvida pontual, responda apenas ao ajuste em um "
+                "parágrafo de até 60 palavras. Não repita a justificativa nem a sequência anterior."
+            )
+        if re.search(r"\b(?:s[oó]|apenas|somente)\b", mensagem_base, re.I):
+            estilo += (
+                "\nSe a última mensagem restringir materiais, use somente o recurso declarado. "
+                "Descarte os objetos das mensagens anteriores. Não pressuponha ferramentas de "
+                "escrita, corte, impressão ou fixação. Antes de responder, confira se cada gesto é possível."
+            )
+        if re.search(r"\b(?:só|so|apenas|somente)\s+(?:(?:tenho|tiver|com|temos)\s+)?(?:uma?\s+)?(?:folhas?\s+de\s+)?papel[.!? ]*$", mensagem_base, re.I):
+            estilo += (
+                "\nO único material é papel em branco, sem instrumentos. Proponha uma ação manual "
+                "como dobrar ou rasgar a folha com as mãos. Não peça desenhos, marcas, escrita, "
+                "recortes com tesoura ou objetos adicionais. Responda em duas ou três frases."
+            )
+
         resposta_ia = await gerar_resposta_async(
+            system_prompt=PROMPT_SISTEMA_METAMORPHIA + estilo,
             prompt=prompt.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt,
             contexto_rag=contexto_combinado,
             fontes_referencia=fontes_docs,

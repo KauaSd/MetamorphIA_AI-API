@@ -343,7 +343,9 @@ async def perguntar_ia_post(
     if not valido:
         return {"resposta": msg_erro}
 
-    fontes = await asyncio.to_thread(buscar_documentos_referencia, pergunta_segura, n_results=3)
+    # A busca curricular só precisa do tema, ano e foco da atividade.
+    tema = pergunta_segura.partition("[CONTEXTO PEDAGÓGICO INDIVIDUAL]")[0].strip()
+    fontes = await asyncio.to_thread(buscar_documentos_referencia, tema, n_results=3) if tema else []
     prompt_pergunta = pergunta_segura
     if payload.instrucoes_ia and payload.instrucoes_ia.strip():
         inst_limpa, _ = sanitizar_dados_sensiveis(payload.instrucoes_ia.strip())

@@ -205,3 +205,36 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
     assert "derivada e integrais" not in prompts_recebidos[0]
     assert "jogo em Python" not in prompts_recebidos[0]
     assert "Estávamos falando de multiplicação." in prompts_recebidos[0]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for mensagem in ["Crie uma atividade de multiplicação com hélices.", "E se eu só tiver papel na aula?"]:
+            r = await client.post("/alunos/1/chat", json={"mensagem":mensagem, "conversa_id":"conv-serie"})
+            assert r.status_code == 200
+            assert not r.json().get("opcoes_adaptacao")
+            assert r.json()["resposta"] == "Resposta."
+            assert mensagem in prompts_recebidos[-1]
+            assert "sinal observável" in prompts_recebidos[-1]
+            assert "hipótese pedagógica" in prompts_recebidos[-1]
+            assert "materiais disponíveis" in prompts_recebidos[-1]
+            assert "contato visual" in prompts_recebidos[-1]
+            assert "conduzir a mão" in prompts_recebidos[-1]
+        modelos = await client.post("/alunos/1/chat", json={
+            "mensagem":"Mostre modelos para adaptar a atividade de matemática.",
+            "modo_adaptacao":"template", "conversa_id":"conv-modelos",
+        })
+        assert modelos.status_code == 200
+        assert modelos.json()["opcoes_adaptacao"]
+
+
+def test_gemini_separa_instrucoes_do_texto_do_professor(monkeypatch):
+    import llm_client
+    chamadas = []
+    def gerar(**dados):
+        chamadas.append(dados)
+        return SimpleNamespace(text="ok")
+    cliente = SimpleNamespace(models=SimpleNamespace(generate_content=gerar))
+    monkeypatch.setattr(llm_client, "genai", SimpleNamespace(Client=lambda **kw: cliente))
+    monkeypatch.setattr(llm_client, "_aguardar_cota_gemini", lambda: None)
+    llm_client._gerar_via_gemini("Só tenho papel.", "teste", "teste", system_prompt="Respeite os materiais.")
+    assert chamadas[0]["contents"] == "Só tenho papel."
+    assert chamadas[0]["config"]["system_instruction"] == "Respeite os materiais."

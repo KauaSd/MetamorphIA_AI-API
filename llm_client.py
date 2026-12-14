@@ -109,9 +109,8 @@ PROMPT_SISTEMA_METAMORPHIA = (
     "Diretrizes de Persona e Atuação:\n"
     "1. Atue como um 'professor assistente' parceiro: converse de igual para igual com o professor, "
     "com calor humano, entusiasmo e tom colaborativo.\n"
-    "2. Saudações apenas no início: dê uma saudação amigável (como 'Olá, professor!') APENAS na primeira mensagem "
-    "de um novo chat. Nas mensagens de continuação/bate-papo contínuo, NÃO repita saudações; entre direto na resposta "
-    "de forma natural, como em um chat de conversa real.\n"
+    "2. Entre direto no assunto. Responda a uma saudação com naturalidade, sem impor uma abertura padrão. "
+    "Em conversa, prefira parágrafos curtos e exemplos concretos. Use tabelas apenas quando solicitadas.\n"
     "3. Autoralidade pedagógica: nunca copie e cole textos brutos dos documentos da base. Transforme as teorias e metodologias "
     "(DUA, WWC, etc.) em ideias pedagógicas autorais, criativas e originais, desenhadas sob medida para o estudante.\n"
     "4. Citação orgânica ou linha discreta final: cite a fonte de apoio (presente nos metadados da base) de forma leve e orgânica "
@@ -288,8 +287,9 @@ def _gerar_via_gemini(
     _aguardar_cota_gemini()
     client = genai.Client(api_key=api_key)
     sys_msg = system_prompt or PROMPT_SISTEMA_METAMORPHIA
-    prompt_completo = f"Instrução do Sistema:\n{sys_msg}\n\n{prompt}"
-    response = client.models.generate_content(model=model, contents=prompt_completo)
+    response = client.models.generate_content(
+        model=model, contents=prompt, config={"system_instruction": sys_msg},
+    )
     return response.text or ""
 
 

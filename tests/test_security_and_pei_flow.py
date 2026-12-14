@@ -1095,3 +1095,95 @@ async def test_rede_vencida_bloqueia_sessao_e_reabre(apps_e_clientes, rede_teste
             contrato.data_fim=date.today()+timedelta(days=30)
             s.commit()
             assert (await client.get(url,headers=gestor)).status_code==200
+
+
+async def test_pei_disponivel_antes_do_storage(apps_e_clientes, monkeypatch):
+    import time
+    import base64
+    from services import storage
+    ctx = apps_e_clientes
+    enviados = []
+    def enviar(chave, dados, mime):
+        time.sleep(1)
+        enviados.append(dados)
+        return "supabase://teste/" + chave
+
+    monkeypatch.setattr(storage, "_supabase_configurado", lambda: True)
+    monkeypatch.setattr(storage, "_upload_supabase", enviar)
+    monkeypatch.setattr(storage, "_download_supabase", lambda caminho: enviados[-1])
+    headers = {"Authorization": f"Bearer {ctx['tok1']}"}
+    url = f"http://localhost:8000/AI/pei/aluno/{ctx['id_aluno']}"
+    async with ctx["client_cls"]() as cliente:
+        inicio = time.perf_counter()
+        resposta = await cliente.post(url, headers=headers, json={
+            "componente_curricular":"Matemática",
+            "respostas":[{"numero_pergunta_geral":1,"pergunta":"O que consegue fazer?",
+                          "resposta":"Soma com material concreto."}]})
+        resposta.raise_for_status()
+        print("TEMPO_PEI_MS", round((time.perf_counter()-inicio)*1000))
+        dados = resposta.json()
+        doc = base64.b64decode(dados["documento_docx_base64"])
+        assert doc.startswith(b"PK") and not enviados
+        download = url + "/" + dados["pei_id"] + "/docx"
+        assert (await cliente.get(download,headers=headers)).content == doc
+        db = ctx["db_database"]
+        with db.Session(db.engine) as s:
+            outro = db.Usuario(nome_usuario="Docente externo", email_usuario="externo-pei@example.org", tipo_usuario="normal")
+            s.add(outro)
+            s.commit()
+            token = ctx["db_security"].criar_access_token(ctx["obter_claims"](s, outro), timedelta(minutes=10))
+        assert (await cliente.get(download,headers={"Authorization":f"Bearer {token}"})).status_code == 403
+        with monkeypatch.context() as falha:
+            def indisponivel(*args):
+                raise TimeoutError()
+            falha.setattr(storage, "_upload_supabase", indisponivel)
+            storage.processar_fila_pei()
+        assert not enviados
+        assert (await cliente.get(download,headers=headers)).content == doc
+        db = ctx["db_database"]
+        with db.Session(db.engine) as sessao:
+            pendente = sessao.get(db.EnvioPei, dados["pei_id"])
+            assert pendente.tentativas == 1
+            pendente.proxima_tentativa = datetime.now(timezone.utc) - timedelta(seconds=1)
+            sessao.commit()
+        storage.processar_fila_pei()
+        assert enviados == [doc]
+        assert (await cliente.get(download,headers=headers)).content == doc
+        storage.processar_fila_pei()
+        assert enviados == [doc]
+
+
+async def test_sugestao_personalizada(apps_e_clientes, monkeypatch):
+    from api.routes import query
+    ctx = apps_e_clientes
+    db = ctx["db_database"]
+    prompts = []
+    async def gerar(prompt, **kwargs):
+        prompts.append(prompt)
+        return "Use cartões de animais em pares."
+    monkeypatch.setattr(query, "gerar_resposta_async", gerar)
+    buscas = []
+    monkeypatch.setattr(query, "buscar_documentos_referencia", lambda texto, **k: buscas.append(texto) or [])
+    with db.Session(db.engine) as sess:
+        aluno = db.Aluno(nome_aluno="Zuleica Exemplo", idade_aluno=9, neuro_aluno="TEA",
+            desc_aluno="Zuleica prefere cartões de animais.", perfil_ia="Evitar estímulos sonoros.",
+            fk_Turma_id_turma=sess.get(db.Aluno,ctx["id_aluno"]).fk_Turma_id_turma,id_prof=ctx["id_user_1"])
+        sess.add(aluno)
+        sess.commit()
+        url=f"http://localhost:8000/AI/acompanhamento/aluno/{aluno.id_aluno}/sugestao"
+        pedido={"disciplina":"Matemática","foco":"Foco e atenção","bimestre":2,
+                "observacao":"Zuleica Exemplo contou em pares."}
+        headers={"Authorization":"Bearer "+ctx["tok1"]}
+        async with ctx["client_cls"]() as client:
+            r=await client.post(url,headers=headers,json=pedido)
+            assert r.status_code==200, r.text
+            assert len(prompts)==1
+            for termo in ["cartões de animais","Evitar estímulos sonoros","contou em pares","Matemática","Foco e atenção"]:
+                assert termo in prompts[0]
+            assert "zuleica" not in prompts[0].lower()
+            assert "Matemática" in buscas[0] and "contou em pares" not in buscas[0]
+            aluno.desc_aluno = aluno.perfil_ia = None
+            sess.commit()
+            pedido["observacao"]=""
+            assert (await client.post(url,headers=headers,json=pedido)).status_code==422
+            assert len(prompts)==1
