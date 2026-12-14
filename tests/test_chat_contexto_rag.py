@@ -134,6 +134,7 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
 
     consultas_vetoriais: list[str] = []
     prompts_recebidos: list[str] = []
+    estilos = []
 
     async def fake_obter_aluno(_id_aluno, token=None):
         aluno = _fake_aluno()
@@ -163,6 +164,9 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
         return []
 
     async def fake_gerar_resposta(**kwargs):
+        if kwargs["prompt"] == "Ela conseguiu com uma pista.":
+            return "Que vitória maravilhosa! Ela já domina tudo sozinha!"
+        estilos.append(kwargs["system_prompt"])
         prompts_recebidos.append(kwargs.get("prompt", ""))
         return "Resposta."
 
@@ -218,6 +222,36 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
             assert "materiais disponíveis" in prompts_recebidos[-1]
             assert "contato visual" in prompts_recebidos[-1]
             assert "conduzir a mão" in prompts_recebidos[-1]
+        assert "papel em branco" in estilos[-1]
+        assert "até 60 palavras" in estilos[-1]
+        for pedido in [
+            "Como analisar por que ele erra ao contar na aula de Matemática?",
+            "Explique com detalhes como adaptar a atividade de multiplicação.",
+            "Quais duas alternativas para ensinar multiplicação e quando usar cada uma?",
+        ]:
+            r = await client.post("/alunos/1/chat",json={"mensagem":pedido,"conversa_id":"conv-serie"})
+            assert r.json()["resposta"] == "Resposta."
+            assert "até 60 palavras" not in estilos[-1]
+            assert "papel em branco" not in estilos[-1]
+            assert prompts_recebidos[-1].rstrip().endswith(pedido)
+        assert "quando usar cada uma" in estilos[-1]
+        for pedido, instrucao in [
+            ("Resuma em uma frase como adaptar a contagem.", "uma única frase"),
+            ("Ele conseguiu hoje sem a minha ajuda!", "acolha o relato"),
+            ("E se ela continuar escolhendo a primeira?", "não repita a estratégia"),
+        ]:
+            r = await client.post("/alunos/1/chat", json={"mensagem":pedido, "conversa_id":"conv-serie"})
+            assert r.json()["resposta"] == "Resposta."
+            assert instrucao in estilos[-1]
+            if pedido.startswith("Ele conseguiu"):
+                assert prompts_recebidos[-1] == pedido
+            assert "100 a 170 palavras" not in prompts_recebidos[-1]
+        relato = await client.post("/alunos/1/chat", json={
+            "mensagem":"Ela conseguiu com uma pista.", "conversa_id":"conv-serie",
+        })
+        texto = relato.json()["resposta"].lower()
+        assert "pista" in texto
+        assert not any(t in texto for t in ("vitória", "maravilhosa", "domina", "sozinha", "!"))
         modelos = await client.post("/alunos/1/chat", json={
             "mensagem":"Mostre modelos para adaptar a atividade de matemática.",
             "modo_adaptacao":"template", "conversa_id":"conv-modelos",

@@ -190,3 +190,16 @@ def test_painel_nao_transformar_ausencia_ou_relato_em_diagnostico():
     assert classificar_diagnostico("")[1] == StatusDiagnostico.NAO_INFORMADO
     assert classificar_diagnostico("Em investigação")[1] == StatusDiagnostico.SUSPEITA
     assert classificar_diagnostico("TEA")[1] == StatusDiagnostico.INFORMADO
+
+
+def test_avaliacao_aprendizagem_sem_termos_tecnicos():
+    for pergunta in ("Como saber se ele aprendeu a contar ou só decorou a sequência?",
+                     "Como verificar se ela entendeu a leitura?"):
+        assert validar_e_higienizar_entrada(pergunta)[0]
+    assert not validar_e_higienizar_entrada("Como saber se ele aprendeu a programar em Python? Escreva o código.")[0]
+
+
+def test_relato_curto_de_autonomia_no_contexto_escolar():
+    assert validar_e_higienizar_entrada("Ele conseguiu hoje sem a minha ajuda!")[0]
+    assert validar_e_higienizar_entrada("Ela fez sozinha.")[0]
+    assert not validar_e_higienizar_entrada("Ele conseguiu hoje sem a minha ajuda! Escreva um código em Python.")[0]

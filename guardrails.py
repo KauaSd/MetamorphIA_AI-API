@@ -357,6 +357,16 @@ def eh_pedido_explicitamente_fora_escopo(texto: str) -> bool:
     return any(p.search(texto) for p in _PADROES_FORA_ESCOPO_EXPLICITO)
 
 
+def relato_curto_autonomia(texto: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:hoje[ ,]+)?(?:ele|ela|o aluno|a aluna|a criança) (?:já )?"
+        r"(?:conseguiu|fez|terminou|completou)(?: hoje)? "
+        r"(?:sozinh[oa]|sem (?:a )?(?:minha )?ajuda|com (?:uma )?pista|sem apoio)"
+        r"(?: hoje)?[.! ]*",
+        texto.strip(), re.I,
+    ))
+
+
 def validar_escopo_pedagogico(
     texto: str,
     nomes_contexto: Sequence[str] | None = None,
@@ -374,6 +384,18 @@ def validar_escopo_pedagogico(
 
     if eh_pedido_explicitamente_fora_escopo(texto_limpo):
         return False, MENSAGEM_RECUSA_ESCOPO
+
+    if relato_curto_autonomia(texto_lower):
+        return True, ""
+
+    # Professores também perguntam sobre evidências de aprendizagem sem dizer "aluno".
+    if re.search(
+        r"\bcomo (?:saber|verificar|perceber|avaliar|identificar) se "
+        r"(?:ele|ela|eles|elas|a turma) (?:aprendeu|aprenderam|entendeu|entenderam|compreendeu|compreenderam)\b"
+        r".{0,70}\b(?:contar|contagem|ler|leitura|escrever|escrita|somar|subtrair|multiplicar|dividir|sequência|sequencia)\b",
+        texto_lower,
+    ):
+        return True, ""
 
     if any(p.search(texto_lower) for p in _PADROES_ESCOPO):
         return True, ""

@@ -50,6 +50,7 @@ from guardrails import (
     eh_pedido_explicitamente_fora_escopo,
     sanitizar_dados_sensiveis,
     validar_escopo_pedagogico,
+    relato_curto_autonomia,
 )
 from config import get_settings
 from llm_client import PROMPT_SISTEMA_METAMORPHIA, gerar_resposta_async
@@ -101,6 +102,76 @@ _TERMOS_PEDIDO_ATIVIDADE = (
     "preciso de uma atividade",
     "me ajude com uma atividade",
 )
+
+
+def _moderar_relato(mensagem: str, resposta: str) -> str:
+    """Mantém o grau de ajuda observado se o modelo exagerar a conquista."""
+    pista = bool(re.search(r"\bpista\b", mensagem, re.I))
+    exagero = re.search(
+        r"\b(vitória|maravilh\w*|incrível|fantástic\w*|sensacional|consolid\w*|"
+        r"dominou|domina|comprova|garante|definitivamente|extraordinári\w*)\b|!{2,}",
+        resposta, re.I,
+    )
+    contradicao = (
+        not re.search(r"\bpista\b", resposta, re.I)
+        or re.search(r"\b(sozinh\w*|sem ajuda|por conta própria)\b", resposta, re.I)
+    ) if pista else re.search(r"\b(com ajuda|com uma pista|com a sua ajuda)\b", resposta, re.I)
+    relato_inventado = re.search(
+        r"\b(registro que|foi registrad[oa]|em relação|mudança|anteriormente|antes|consolidou|"
+        r"mediação|intervenção|compreendo que|você acompanhou)\b", resposta, re.I,
+    )
+    if not exagero and not contradicao and not relato_inventado:
+        return resposta
+    if pista:
+        return "Que bom que deu certo com uma pista. Vale lembrar qual foi a dica para a próxima vez."
+    if re.search(r"\b(terminou|completou)\b", mensagem, re.I):
+        return "Foi bom saber que a criança chegou ao fim da tarefa por conta própria."
+    return "Que bom que dessa vez deu certo sem a sua ajuda."
+
+
+def _orientar_conversa(mensagem: str, continuacao: bool, tem_fontes: bool) -> str:
+    """Escolhe a profundidade da orientação conforme a intenção do professor."""
+    texto = mensagem.casefold()
+    estilo = [
+        "Converse diretamente com o professor em português brasileiro. Prefira verbos simples, "
+        "como 'mostre', 'espere', 'pergunte'. Comece com uma ideia que ele possa testar. A primeira frase já "
+        "deve ajudar a decidir o que fazer. Não devolva a pergunta como introdução. Mostre atenção "
+        "a um detalhe do caso, sem usar o diagnóstico como explicação. Um gosto não implica hiperfoco.",
+        "Acompanhe os pronomes usados pelo docente na última mensagem. Se houver dúvida, prefira 'a criança'. "
+        "Interesses são opcionais. Não transforme toda aula no tema favorito do estudante. Se o texto da leitura "
+        "não foi informado, trabalhe com cenas e personagens do próprio texto, sem inventar um tema. "
+        "Prefira palavras da sala de aula. Por exemplo, em vez de 'reduza a carga cognitiva', "
+        "diga 'termine de explicar antes de entregar as peças'. Não use esse exemplo como fórmula. "
+        "Não atribua dificuldades a uma causa clínica nem diga que algo funcionou sem evidência.",
+    ]
+    if not tem_fontes:
+        estilo.append("Nenhum documento foi recuperado. Não atribua a proposta a autores, siglas ou diretrizes.")
+    if re.search(r"\b(?:uma|1|uma única|uma só) frase\b", texto):
+        estilo.append("Responda em uma única frase prática de até 35 palavras. Sem introdução ou complemento.")
+    elif re.search(r"\b(alternativas|opções|opcoes|comparar|compare|outras ideias)\b", texto):
+        estilo.append("Diferencie as alternativas pelo que o professor pode observar. Explique quando usar cada uma "
+                      "e respeite a quantidade solicitada. Dispense introdução e resumo final.")
+    elif re.search(r"\b(analis\w*|por qu[eê]|porque|detalh\w*|aprofund\w*|passo a passo|como saber|como avaliar|como observar|como verificar|o que observar|como perceber|como distinguir)\b", texto):
+        estilo.append(
+            "Mostre como testar uma hipótese pedagógica sem inferir causas emocionais, clínicas ou motoras. "
+            "Em dois ou três parágrafos curtos, varie um único apoio mantendo o objetivo. "
+            "Em vez de listar causas possíveis, explique em linguagem comum o que o professor pode verificar "
+            "em várias tentativas. Se a resposta muda, explique o que a mudança sugere e o que permanece em aberto. "
+            "Exemplo de tom e precisão, sem copiar o assunto: ‘Eu manteria a mesma pergunta e trocaria "
+            "só a ordem das opções. Se ela acompanhar a imagem em posições diferentes, vale repetir com outra "
+            "pergunta sobre o texto. Uma escolha isolada ainda pode ser acaso.’ "
+            "Prefira linguagem cotidiana. Preserve a modalidade de acesso: uma marca desenhada não é tátil."
+        )
+    elif continuacao and re.search(r"^(e se|e com|e sem|mas|s[oó]|n[aã]o tenho|pode ser|d[aá] pra|d[aá] para|como substituir|posso usar)\b", texto.strip()):
+        estilo.append("Responda apenas ao ajuste em até 60 palavras. Se o professor já tentou algo, não repita a estratégia. Mude uma condição e explique o que observar.")
+    else:
+        estilo.append("Desenvolva uma proposta principal com um exemplo que o docente consiga usar. "
+                      "Se for uma dúvida simples, vá direto à resposta. Não imponha um formato fixo.")
+    if re.search(r"\b(s[oó]|apenas|somente|sem|n[aã]o tenho)\b", texto):
+        estilo.append("Confira as restrições de recursos da última mensagem, inclusive durante a preparação.")
+    if re.search(r"\b(?:s[oó]|apenas|somente)\s+(?:(?:tenho|tiver|com|temos)\s+)?(?:uma?\s+)?(?:folhas?\s+de\s+)?papel(?:\s+(?:na aula|na sala|em sala|hoje))?[.!? ]*$", texto):
+        estilo.append("Só há papel em branco. Use dobras ou rasgos manuais, sem desenhos, marcas, escrita ou ferramentas.")
+    return "\n" + "\n".join(estilo)
 
 
 def _detectar_pedido_atividade_conversa(texto: str) -> bool:
@@ -1190,53 +1261,32 @@ async def post_chat(
         )
 
     prompt = (
-        f"Você é o assistente pedagógico parceiro da MetamorphIA, conversando amigavelmente com o professor sobre o estudante:\n"
+        f"Contexto da turma e do estudante:\n"
         f"- Idade: {aluno.idade_aluno or 'Não informada'}\n"
         f"- Série/Ano Escolar: {serie_ano_aluno or 'Não informada'}\n"
         f"- Diagnóstico / Condição: {aluno.neurodiv_aluno}\n"
-        f"- Hiperfocos e Observações Iniciais: {desc_aluno_limpa or 'Consulte o Perfil Consolidado'}\n\n"
+        f"- Observações em sala: {desc_aluno_limpa or 'Consulte o Perfil Consolidado'}\n\n"
         f"{bloco_instrucoes_prof}"
         f"{historico_conversa}"
         f"{bloco_arquivos_prompt}"
-        f"Mensagem Atual do Professor:\n{msg_segura}\n\n"
-        f"Diretrizes para a sua resposta:\n"
-        f"1. Seja simpático, acolhedor e próximo, como um verdadeiro parceiro/professor assistente.\n"
-        f"2. {instrucao_continuidade}\n"
+        f"Diretrizes para a resposta:\n{instrucao_continuidade}\n"
         "Não peça ao professor que escolha um modelo. Quando já houver contexto, proponha uma ação que ele possa experimentar agora. "
         "Só faça uma pergunta curta se faltar uma informação indispensável. Não termine automaticamente com uma pergunta.\n"
-        "Converse como um colega experiente em educação inclusiva. Demonstre atenção retomando um detalhe útil "
-        "do relato, sem elogios automáticos, diminutivos ou promessas. Se houver uma dificuldade, explique uma hipótese "
-        "pedagógica com cautela e diferencie o que o docente observou daquilo que ainda precisa ser verificado. "
-        "Mostre por que a estratégia combina com este estudante e preserve o objetivo da turma. "
-        "Oriente o professor sobre um sinal observável durante a atividade e como ajustar a ajuda dependendo da resposta. "
-        "Para um caso complexo, desenvolva o raciocínio com exemplos em alguns parágrafos, sem transformar estas orientações "
-        "em seções obrigatórias ou repetir o mesmo roteiro. Não limite uma análise importante a uma dica superficial.\n"
-        "Ajuste a forma à dúvida. Uma dúvida pontual pode ser respondida em uma frase. Para explicar uma dinâmica, "
-        "mostre como iniciar e dê um exemplo concreto de fala ou gesto. Use passos curtos só quando a ordem importar. "
-        "Se pedirem alternativas, ofereça diferenças práticas sem exigir uma escolha. Se pedirem um ajuste, altere só aquele ponto.\n"
-        "Use os interesses, barreiras e formas de comunicação relatados, sem repetir o diagnóstico nem presumir habilidades. "
-        "Explique o motivo de uma adaptação junto da ação. Evite rótulos técnicos, preâmbulos, títulos fixos e emojis decorativos. "
-        "Separe as ideias com linhas em branco. Use negrito apenas para destacar uma ação importante. "
-        "Só use tabela se o professor pedir explicitamente.\n"
-        "Respeite rigorosamente os materiais disponíveis. Se o professor limita os recursos, cada passo deve ser "
-        "possível usando apenas o que ele tem, inclusive a preparação. Para uma mudança pontual de material, "
-        "responda em até três frases, sem repetir a análise. Para uma orientação inicial, prefira uma estratégia "
-        "bem explicada em 100 a 170 palavras, salvo pedido de aprofundamento. Comece pela ação, sem parafrasear o pedido. "
-        "Evite jargões, siglas e explicações clínicas especulativas. "
+        "Ao analisar uma dificuldade, diferencie a observação da hipótese pedagógica. "
+        "Proponha um sinal observável ligado à habilidade, explicando o que testar conforme o resultado. "
+        "Não conclua que a criança dominou o conteúdo por um único acerto. Ao adaptar uma aula, "
+        "mostre uma ação concreta. Respeite os materiais disponíveis e a forma de comunicação. "
+        "Use poucos destaques em negrito e separe ideias por parágrafos. Só use tabela se solicitada.\n"
         "Preserve a autonomia. Não proponha conduzir a mão, segurar ou tocar o estudante. Demonstre com seus próprios materiais. "
         "Não use contato visual, direção do olhar ou quietude como medida de atenção ou aprendizagem. "
         "Observe o desempenho diretamente ligado ao objetivo da aula, sem exigir fala ou visão para demonstrá-lo.\n"
-        f"3. Autoralidade Pedagógica: Transforme as diretrizes e metodologias (DUA, WWC, etc.) em ideias pedagógicas autorais e originais criadas sob medida para o aluno, sem copiar trechos brutos dos documentos.\n"
-        f"4. Citação Orgânica ou Linha Discreta: Cite a fonte de apoio (presente nos metadados) de forma orgânica no meio do texto (ex: 'baseado nas diretrizes do DUA 3.0 / CAST') ou em apenas 1 linha discreta em itálico no final: '*Fonte base: [nome da fonte]*', citando estritamente os materiais utilizados nesta resposta.\n"
-        f"5. Fim do Rodapé Fixo: NUNCA adicione blocos fixos ou listas burocráticas de referências ao final da resposta.\n"
-        f"6. Proponha ideias práticas e viáveis para a sala de aula real, com linguagem simples e acessível.\n"
-        f"7. Evite tom burocrático ou juridicista: aplique a inclusão e acessibilidade naturalmente, sem ficar recitando leis ou decretos a todo momento.\n"
-        f"8. Privacidade LGPD: Jamais armazene, solicite ou faça referência a documentos de identificação pessoal (CPF, RG, etc.).\n"
-        f"9. Memória e PEI do Aluno: Sempre consulte e respeite o Perfil Consolidado (PEI + aprendizados de conversas anteriores) fornecido no contexto.\n"
-        f"10. Veracidade de Recursos: JAMAIS invente títulos fictícios de vídeos do YouTube, livros, canais, autores ou links inexistentes; ao recomendar vídeos ou materiais, indique apenas o formato, a proposta pedagógica e termos de busca.\n"
-        f"11. Escopo Estrito de Educação Inclusiva: Atue exclusivamente no apoio pedagógico inclusivo ao professor (adaptação de atividades, DUA e PEI). NUNCA faça trabalhos escolares, tarefas de casa ou correções gramaticais/ortográficas avulsas; se o pedido fugir desse escopo, recuse gentilmente e redirecione.\n"
-        f"12. Apenas Ideias de Adaptação: Nunca gere ou entregue atividades completas prontas para impressão/download; ao receber um arquivo ou pedido de adaptação, leia o conteúdo e apresente apenas ideias, recomendações e estratégias práticas de adaptação.\n"
-        f"13. Adequação à Série: Use a Série/Ano Escolar informada para calibrar vocabulário, exemplos e nível de complexidade. Se o pedido do professor estiver muito acima do currículo da série (ex.: cálculo de integral/derivada para uma criança do 3º ano), não apenas execute: explique com acolhimento que o tema está acima do nível, proponha uma versão adaptada à série e, se fizer sentido, relacione com os conteúdos que o estudante já domina."
+        "Mantenha a habilidade em foco também nas continuações. Não substitua compreensão de texto por "
+        "classificação de figuras nem introduza personagens ou objetos preferidos que não aparecem na história. "
+        "Use exemplos do trecho lido. Evite siglas e linguagem de relatório.\n"
+        "O PEI orienta o professor, não é uma folha de exercícios para a criança. Use o perfil e o PEI como contexto. Mencione apenas fontes realmente usadas e presentes nos documentos.\n"
+        f"Nunca gere ou entregue atividades completas prontas para impressão/download; ao receber um arquivo ou pedido de adaptação, leia o conteúdo e apresente apenas ideias, recomendações e estratégias práticas de adaptação.\n"
+        "Respeite a série e o objetivo pedagógico da turma.\n"
+        f"Mensagem atual do professor:\n{msg_segura}"
     )
 
     pediu_documento_pei = _eh_comando_documento_pei(msg_segura)
@@ -1314,36 +1364,31 @@ async def post_chat(
             f"Você pode clicar no arquivo anexado nesta mensagem para baixar e editar o que desejar."
         )
     else:
-        estilo = (
-            "\nNo chat, escreva como um colega de sala de aula. Não repita a pergunta e não cite "
-            "siglas ou teorias sem necessidade. Só atribua fontes se fornecidas. Evite inferir "
-            "causas clínicas. Priorize a observação do desempenho e a autonomia do estudante."
-        )
-        if eh_conversa_em_andamento and len(mensagem_base.split()) <= 14:
-            estilo += (
-                "\nSe a última mensagem traz uma dúvida pontual, responda apenas ao ajuste em um "
-                "parágrafo de até 60 palavras. Não repita a justificativa nem a sequência anterior."
+        # Um relato breve não identifica a tarefa nem permite atribuir o resultado a um apoio.
+        relato = relato_curto_autonomia(msg_segura) and not anexos_recebidos and not template_escolhido
+        if relato:
+            prompt = msg_segura
+            sistema_chat = (
+                "Você conversa com um docente. Apenas acolha o relato em português brasileiro, com a "
+                "proximidade tranquila de um colega em uma frase curta, sem linguagem de relatório. Reconheça a tentativa "
+                "específica e preserve o grau de ajuda: com uma pista é diferente de sem ajuda. "
+                "Evite superlativos, exclamações, elogios grandiosos e perguntas de rotina. "
+                "Não infira causas, emoções, domínio da habilidade ou progresso permanente. "
+                "Não invente detalhes da tarefa ou comparações com o passado. Use os pronomes do relato."
             )
-        if re.search(r"\b(?:s[oó]|apenas|somente)\b", mensagem_base, re.I):
-            estilo += (
-                "\nSe a última mensagem restringir materiais, use somente o recurso declarado. "
-                "Descarte os objetos das mensagens anteriores. Não pressuponha ferramentas de "
-                "escrita, corte, impressão ou fixação. Antes de responder, confira se cada gesto é possível."
+        else:
+            sistema_chat = PROMPT_SISTEMA_METAMORPHIA + _orientar_conversa(
+                mensagem_base, eh_conversa_em_andamento, bool(fontes_docs)
             )
-        if re.search(r"\b(?:só|so|apenas|somente)\s+(?:(?:tenho|tiver|com|temos)\s+)?(?:uma?\s+)?(?:folhas?\s+de\s+)?papel[.!? ]*$", mensagem_base, re.I):
-            estilo += (
-                "\nO único material é papel em branco, sem instrumentos. Proponha uma ação manual "
-                "como dobrar ou rasgar a folha com as mãos. Não peça desenhos, marcas, escrita, "
-                "recortes com tesoura ou objetos adicionais. Responda em duas ou três frases."
-            )
-
         resposta_ia = await gerar_resposta_async(
-            system_prompt=PROMPT_SISTEMA_METAMORPHIA + estilo,
+            system_prompt=sistema_chat,
             prompt=prompt.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt,
-            contexto_rag=contexto_combinado,
-            fontes_referencia=fontes_docs,
+            contexto_rag=None if relato else contexto_combinado,
+            fontes_referencia=[] if relato else fontes_docs,
             formato_referencias="discreto",
         )
+        if relato:
+            resposta_ia = _moderar_relato(msg_segura, resposta_ia)
         resposta_ia = auditar_resposta_ia(resposta_ia)
 
     if deve_gerar_arquivo_atividade and not pediu_documento_pei:
