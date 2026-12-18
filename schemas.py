@@ -328,6 +328,8 @@ class PeiCriarResponse(BaseModel):
 
 
 class PeiResumo(BaseModel):
+    bimestre: Optional[int] = None
+    disciplina: Optional[str] = None
     pei_id: str
     data: str
     resumo: str

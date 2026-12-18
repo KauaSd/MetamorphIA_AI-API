@@ -244,6 +244,7 @@ async def salvar_pei_arquivo_db(
     token: Optional[str] = None,
     base_url: Optional[str] = None,
     timeout: float = 30.0,
+    periodo_bimestre: Optional[int] = None,
 ) -> dict[str, Any]:
     """Salva o .docx do PEI no Supabase Storage via API-DB e ativa pei_feito + validade de 60 dias."""
     from guardrails import sanitizar_dados_sensiveis
@@ -251,6 +252,7 @@ async def salvar_pei_arquivo_db(
     corpo: dict[str, Any] = {
         "pei_id": pei_id,
         "arquivo_nome": arquivo_nome,
+        "periodo_bimestre": periodo_bimestre,
         "documento_docx_base64": documento_docx_base64,
         "validade_dias": int(validade_dias),
     }

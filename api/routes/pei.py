@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import glob
+from functools import lru_cache
 import io
 import json
 import logging
@@ -824,6 +825,11 @@ def gerar_respostas_gerais_pei(
             f"Pergunta 3: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[3]}\n"
             f"Pergunta 4: {NORTEAMENTO_REDACAO_PERGUNTAS_GERAIS[4]}\n\n"
             f"ATENÇÃO: o norteamento acima orienta apenas COMO organizar e conectar as ideias. A matéria-prima concreta (habilidades, conteúdos, recursos, instrumentos e atividades) deve vir exclusivamente das respostas do professor e do contexto real do estudante. PROIBIDO acrescentar qualquer item que não tenha sido escolhido/digitado pelo professor.\n\n"
+            "Diferencie a situação observada da intervenção planejada. Relate no presente apenas o que "
+            "o professor já observou. Para ações futuras, explicite o apoio e a finalidade sem prometer progresso. "
+            "Na avaliação, relacione a ação observável ao objetivo e ao apoio oferecido. Não trate hesitação, "
+            "olhar ou expressão emocional como prova de aprendizagem. Não invente prazos, percentuais ou diagnósticos. "
+            "Cada seção deve cumprir sua função, sem repetir parágrafos. Use linguagem escolar clara, sem emojis.\n"
             f"DIRETRIZ DE CENTRALIDADE NAS RESPOSTAS DO PROFESSOR:\n"
             f"- O eixo central de cada resposta geral deve ser exatamente o que o professor selecionou/respondeu abaixo e o contexto real do estudante.\n"
             f"- Baseie cada resposta geral ESTRITAMENTE no que o professor selecionou/respondeu abaixo e no contexto real do estudante.\n"
@@ -902,6 +908,10 @@ def gerar_respostas_gerais_pei(
                 "A IA não retornou todas as respostas do PEI. Tente novamente."
             )
 
+        if len({texto.casefold() for texto in respostas_ia.values()}) == 1:
+            raise LLMIndisponivelError(
+                "A IA repetiu a mesma resposta nas quatro seções do PEI. Tente novamente."
+            )
         return respostas_ia
 
     return respostas_padrao
@@ -1016,6 +1026,20 @@ def _definir_texto_paragrafo_identificacao(
         t_val.text = valor
 
 
+@lru_cache(maxsize=2)
+def _base_docx(caminho: Path, versao_ns: int, tamanho: int) -> tuple[bytes, bytes]:
+    """Compartilha só dados imutáveis do modelo, nunca o XML preenchido de um aluno."""
+    base = io.BytesIO()
+    with zipfile.ZipFile(caminho, "r") as origem, zipfile.ZipFile(
+        base, "w", compression=zipfile.ZIP_DEFLATED
+    ) as destino:
+        xml = origem.read("word/document.xml")
+        for nome in origem.namelist():
+            if nome != "word/document.xml":
+                destino.writestr(nome, origem.read(nome))
+    return base.getvalue(), xml
+
+
 def montar_docx_pei(
     nome_aluno: str,
     respostas_gerais: dict[int, str],
@@ -1028,10 +1052,8 @@ def montar_docx_pei(
     w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     ns = {"w": w_ns}
 
-    with zipfile.ZipFile(caminho_modelo, "r") as zin:
-        xml_bytes = zin.read("word/document.xml")
-        arquivos_zip = {name: zin.read(name) for name in zin.namelist() if name != "word/document.xml"}
-
+    info = caminho_modelo.stat()
+    base, xml_bytes = _base_docx(caminho_modelo, info.st_mtime_ns, info.st_size)
     tree = ET.fromstring(xml_bytes)
     body = tree.find("w:body", ns)
     if body is None:
@@ -1125,33 +1147,24 @@ def montar_docx_pei(
     body[:] = novos_elementos
     novo_xml = ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    buffer = io.BytesIO(base)
+    with zipfile.ZipFile(buffer, "a", compression=zipfile.ZIP_DEFLATED) as zout:
         zout.writestr("word/document.xml", novo_xml)
-        for nome_arq, conteudo_bytes in arquivos_zip.items():
-            zout.writestr(nome_arq, conteudo_bytes)
 
     return buffer.getvalue()
 
 
-async def _resolver_ano_escolar_turma(
-    aluno: Any,
-    ano_informado: Optional[str],
-    token: Optional[str],
-) -> str:
-    ano_limpo = (ano_informado or "").strip()
-    if getattr(aluno, "id_turma", None):
-        try:
-            turma = await obter_turma(int(aluno.id_turma), token=token)
-            serie = (getattr(turma, "serie_ano", None) or "").strip()
-            if serie:
-                return serie
-            nome_t = (getattr(turma, "nome_turma", None) or "").strip()
-            if nome_t:
-                return nome_t
-        except Exception:
-            pass
-    return ano_limpo or "Ensino Fundamental"
+async def _contexto_turma_pei(aluno: Any, ano_informado: Optional[str], token: Optional[str]) -> tuple[str, list[str]]:
+    ano = (ano_informado or "").strip() or "Ensino Fundamental"
+    if not getattr(aluno, "id_turma", None):
+        return ano, []
+    try:
+        turma = await obter_turma(int(aluno.id_turma), token=token)
+    except Exception:
+        return ano, []
+    serie = (getattr(turma, "serie_ano", None) or "").strip()
+    nome = (getattr(turma, "nome_turma", None) or "").strip()
+    return serie or nome or ano, list(getattr(turma, "disciplinas", None) or [])
 
 
 @router.post("/alunos/{id_aluno}/pei/inicial", response_model=PeiInicialResponse)
@@ -1178,7 +1191,7 @@ async def criar_pei_inicial(
     except Exception as exc:
         levantar_http_de_erro_db(exc, msg_nao_encontrado=f"Aluno {id_aluno} não encontrado na base de dados.")
 
-    ano_escolar_efetivo = await _resolver_ano_escolar_turma(aluno, req.ano_escolar, token_jwt)
+    ano_escolar_efetivo, _ = await _contexto_turma_pei(aluno, req.ano_escolar, token_jwt)
     if ano_fora_do_fundamental_i(ano_escolar_efetivo):
         raise HTTPException(status_code=422, detail="O PEI atende turmas do 1º ao 5º ano.")
 
@@ -1221,7 +1234,7 @@ async def criar_pei_inicial(
         id_aluno=id_aluno,
         nome_aluno="estudante",
         neurodivergencia=neuro_limpa,
-        contexto_aluno=contexto_aluno.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else contexto_aluno,
+        contexto_aluno=_omitir_nome_pei(contexto_aluno, aluno.nome_aluno),
         componente_curricular=componente_normalizado,
         ano_escolar=ano_escolar_efetivo,
         periodo_bimestre=req.periodo_bimestre or 1,
@@ -1255,7 +1268,7 @@ async def _processar_criacao_pei(
     )
 
     componente, _ = sanitizar_dados_sensiveis(_normalizar_nome_componente(payload.componente_curricular))
-    ano_escolar_efetivo = await _resolver_ano_escolar_turma(aluno, payload.ano_escolar, token_jwt)
+    ano_escolar_efetivo, disciplinas = await _contexto_turma_pei(aluno, payload.ano_escolar, token_jwt)
     if ano_fora_do_fundamental_i(ano_escolar_efetivo):
         raise HTTPException(status_code=422, detail="O PEI atende turmas do 1º ao 5º ano.")
     ano_escolar, _ = sanitizar_dados_sensiveis(ano_escolar_efetivo)
@@ -1263,7 +1276,7 @@ async def _processar_criacao_pei(
 
     fontes_docs = await asyncio.to_thread(
         _buscar_habilidades_curriculares, componente, ano_escolar,
-        " ".join(item.resposta for item in payload.respostas),
+        _omitir_nome_pei(" ".join(item.resposta for item in payload.respostas), aluno.nome_aluno),
     )
     textos_rag = "\n\n".join(f"[{f['titulo']}]: {f['texto']}" for f in fontes_docs)
 
@@ -1279,8 +1292,13 @@ async def _processar_criacao_pei(
         nome_aluno="estudante",
         idade_aluno=aluno.idade_aluno,
         neurodivergencia=neuro_limpa,
-        contexto_aluno=contexto_aluno.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else contexto_aluno,
-        respostas_subperguntas=payload.respostas,
+        contexto_aluno=_omitir_nome_pei(contexto_aluno, aluno.nome_aluno),
+        respostas_subperguntas=[
+            item.model_copy(update={
+                "pergunta": _omitir_nome_pei(item.pergunta, aluno.nome_aluno),
+                "resposta": _omitir_nome_pei(item.resposta, aluno.nome_aluno),
+            }) for item in payload.respostas
+        ],
         componente_curricular=componente,
         ano_escolar=ano_escolar,
         periodo_bimestre=bimestre,
@@ -1297,7 +1315,8 @@ async def _processar_criacao_pei(
         respostas_gerais=respostas_gerais_int,
     )
 
-    docx_bytes = montar_docx_pei(
+    docx_bytes = await asyncio.to_thread(
+        montar_docx_pei,
         nome_aluno=nome_aluno_limpo,
         respostas_gerais=respostas_gerais_int,
         nome_professor_regente=prof_regente,
@@ -1306,12 +1325,19 @@ async def _processar_criacao_pei(
         periodo_bimestre=bimestre,
     )
 
+    # Identificação fica no documento entregue. O perfil e os vetores só precisam do planejamento.
+    plano_pedagogico = f"{componente} · {ano_escolar} · {bimestre}º bimestre\n\n" + "\n\n".join(
+        f"{PERGUNTAS_GERAIS_MODELO[n]}\n{respostas_gerais_int[n]}" for n in (1, 2, 3, 4)
+    )
+    for nome in (nome_aluno_limpo, prof_regente, prof_esp):
+        plano_pedagogico = _omitir_nome_pei(plano_pedagogico, nome)
+
     # Sintetiza imediatamente o perfil_ia consolidado do aluno a partir da descrição + PEI elaborado
     if payload.descricao_aluno and not aluno.desc_aluno:
         aluno.desc_aluno = sanitizar_dados_sensiveis(payload.descricao_aluno)[0]
     perfil_sintetizado, _, indicadores_gerados, metas_geradas = await gerar_contexto_sintetizado_aluno(
         aluno=aluno,
-        contexto_pei=documento_gerado,
+        contexto_pei=plano_pedagogico,
         sincronizar_db=False,
         token=token_jwt,
     )
@@ -1333,6 +1359,7 @@ async def _processar_criacao_pei(
                 arquivo_nome=arquivo_nome,
                 documento_docx_base64=docx_b64,
                 componente_curricular=componente,
+                periodo_bimestre=bimestre,
                 perfil_ia=perfil_sintetizado,
                 desc_aluno=payload.descricao_aluno,
                 indicadores_desenvolvimento=indicadores_gerados,
@@ -1346,9 +1373,9 @@ async def _processar_criacao_pei(
 
     # Indexa o PEI desta disciplina no pgvector do aluno (preservando os PEIs de outras disciplinas)
     chunks_pei = dividir_texto_pei_em_chunks(
-        texto_pei=documento_gerado,
+        texto_pei=plano_pedagogico,
         disciplina=componente,
-        nome_aluno=nome_aluno_limpo,
+        nome_aluno="Estudante",
     )
     if chunks_pei:
         await indexar_contexto_aluno_pgvector(
@@ -1363,15 +1390,7 @@ async def _processar_criacao_pei(
 
     from api.routes.dashboard_aluno import calcular_status_multi_pei_usuario
 
-    tags_multi_pei = usuario_autenticado.get("tags") or []
-    if aluno.id_turma:
-        try:
-            turma_pei = await obter_turma(aluno.id_turma, token=token_jwt)
-            if getattr(turma_pei, "disciplinas", None):
-                tags_multi_pei = list(turma_pei.disciplinas)
-        except Exception:
-            pass
-
+    tags_multi_pei = disciplinas or usuario_autenticado.get("tags") or []
     status_multi = calcular_status_multi_pei_usuario(
         aluno=aluno,
         tags_usuario=tags_multi_pei,
@@ -1486,7 +1505,7 @@ async def get_peis_aluno(
         peis = await listar_peis_aluno_db(id_aluno=id_aluno, token=token_jwt)
     except Exception as exc:
         levantar_http_de_erro_db(exc, msg_nao_encontrado=f"Aluno {id_aluno} não encontrado na base de dados.")
-    return [PeiResumo(pei_id=p["pei_id"], data=p.get("data", ""), resumo=p.get("resumo", "")) for p in peis]
+    return [PeiResumo(bimestre=p.get("bimestre"), disciplina=p.get("disciplina"), pei_id=p["pei_id"], data=p.get("data", ""), resumo=p.get("resumo", "")) for p in peis]
 
 
 @router.get("/alunos/{id_aluno}/pei/{pei_id}", response_model=PeiDetalhe)
@@ -1572,6 +1591,7 @@ async def importar_pei_arquivo(
                 arquivo_nome=arquivo_nome,
                 documento_docx_base64=docx_b64,
                 componente_curricular=componente,
+                periodo_bimestre=bimestre,
                 perfil_ia=perfil_sintetizado,
                 indicadores_desenvolvimento=indicadores_gerados,
                 metas_bimestre=metas_geradas,

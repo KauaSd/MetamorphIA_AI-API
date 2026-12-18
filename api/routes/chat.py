@@ -4,6 +4,7 @@ import asyncio
 import base64
 from datetime import datetime, timezone
 import re
+import logging
 import uuid
 from typing import Any, Literal, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
@@ -104,6 +105,56 @@ _TERMOS_PEDIDO_ATIVIDADE = (
 )
 
 
+_CUMPRIMENTO = re.compile(
+    r"(?:(?:o+i+|ol[aá]+|opa|e\s*a[ií]+|eae|hey|ei+|hello|hi)\s*)?"
+    r"(?:(bom dia+|boa tarde+|boa noite+)\s*)?"
+    r"(?:tudo (?:bem|bom|certo)|como vai|como est[aá]|pode me ajudar|me ajuda)?",
+    re.I,
+)
+
+
+def _responder_mensagem_social(mensagem: str) -> str | None:
+    """Só intercepta cumprimentos e agradecimentos completos, nunca um pedido que começa com oi."""
+    texto = re.sub(r"[\s!?,.:;…👋😊🙂🙏😄😁🏻-🏿️]+", " ", mensagem).strip()
+    if not texto:
+        return "Oi! Como posso ajudar?" if "👋" in mensagem else None
+    if re.fullmatch(r"(?:muito )?(?:obrigad[oa]+|valeu+|vlw|obg)(?: pela ajuda)?", texto, re.I):
+        return "Por nada! Estou por aqui."
+    match = _CUMPRIMENTO.fullmatch(texto)
+    if not match:
+        return None
+    periodo = (match.group(1) or "").lower()
+    saudacao = next((s for s in ("Bom dia", "Boa tarde", "Boa noite")
+                     if periodo.startswith(s.lower())), "Oi")
+    return f"{saudacao}! Como posso ajudar?"
+
+
+def _inferencia_fragil(texto: str) -> bool:
+    """Detecta afirmações que usam uma reação isolada como prova de aprendizagem."""
+    for frase in re.split(r"[.!?\n]", texto.casefold().replace("*", "")):
+        sinal = re.search(r"\b(?:carinha|olhar|contato visual|hesita\w*|demora\w*|sorriso)\b", frase)
+        if not sinal:
+            continue
+        trecho = frase[sinal.end():][:200]
+        conclusao = re.search(r"\b(?:indica|mostra|prova|significa|demonstra|confirma|revela|comprova|podemos concluir)\b", trecho)
+        if not conclusao or re.search(r"\b(?:não|nunca|nem)\b", trecho[:conclusao.start()]):
+            continue
+        if re.search(r"\b(?:aprend\w*|domin\w*|consolid\w*|compreen\w*|entend\w*|sab\w*)\b", trecho[conclusao.end():]):
+            return True
+    return False
+
+
+def _formatar_resposta_chat(texto: str) -> str:
+    """Converte teclas numéricas em Markdown sem apagar quantidades ou operadores."""
+    texto = texto.replace("🔟", "10\u20e3")
+    texto = re.sub(r"(?m)^([ \t]*)(10|[0-9])\ufe0f?\u20e3[ \t]+(?=[^\W\d_]|[*])",
+                   r"\1\2. ", texto)
+    texto = re.sub(r"([0-9])\ufe0f?\u20e3", r"\1", texto)
+    texto = re.sub(r"(?:[\U0001F300-\U0001FAFF✨⭐✅☑⚠❗❓✔✏▪▶]\ufe0f?\u200d?)+", "", texto)
+    texto = re.sub(r"(?m)^[ \t]+(?=\*\*)|[ \t]+$", "", texto)
+    return re.sub(r"\n{3,}", "\n\n", texto).strip()
+
+
 def _moderar_relato(mensagem: str, resposta: str) -> str:
     """Mantém o grau de ajuda observado se o modelo exagerar a conquista."""
     pista = bool(re.search(r"\bpista\b", mensagem, re.I))
@@ -133,6 +184,15 @@ def _orientar_conversa(mensagem: str, continuacao: bool, tem_fontes: bool) -> st
     """Escolhe a profundidade da orientação conforme a intenção do professor."""
     texto = mensagem.casefold()
     estilo = [
+        "Prefira até 140 palavras para uma sugestão comum. Em avaliações, mostre como verificar o objetivo "
+        "em vez de medir atenção. Contar objetos e reconhecer o total são habilidades diferentes. "
+        "Se houver apenas papel, explique como preparar todas as peças com a própria folha. "
+        "Escreva sem emojis, carinhas e marcadores decorativos. Use palavras para figuras, cores e quantidades. "
+        "Separe parágrafos com uma linha em branco. Use uma lista numerada só quando a ordem importar, "
+        "com até três passos, salvo pedido explícito. Priorize uma intervenção viável com o material disponível. "
+        "Não acrescente telas, sons, pausas cronometradas ou recursos sem justificativa no relato. "
+        "Avalie a habilidade pela ação da criança em mais de uma tentativa. Uma carinha, hesitação, "
+        "rapidez ou expressão de preferência não prova compreensão nem falta de aprendizagem.",
         "Converse diretamente com o professor em português brasileiro. Prefira verbos simples, "
         "como 'mostre', 'espere', 'pergunte'. Comece com uma ideia que ele possa testar. A primeira frase já "
         "deve ajudar a decidir o que fazer. Não devolva a pergunta como introdução. Mostre atenção "
@@ -710,6 +770,19 @@ async def post_chat(
     if dados_sensiveis_encontrados:
         return ChatResponse(resposta=MENSAGEM_ALERTA_DADOS_SENSIVEIS, conversa_id=conversa_id, descartar_entrada=True)
 
+    if not (anexos_recebidos or payload.template_id or payload.modo_adaptacao or payload.gerar_arquivo_atividade):
+        cumprimento = _responder_mensagem_social(msg_segura)
+        if cumprimento:
+            if not payload.persistido_pelo_gateway:
+                try:
+                    await registrar_turno_conversa_db(
+                        id_aluno=id_aluno, conversa_id=conversa_id, mensagem_usuario=msg_segura,
+                        resposta_ia=cumprimento, titulo="Conversa", token=token_jwt,
+                    )
+                except Exception as exc:
+                    levantar_http_de_erro_db(exc, msg_nao_encontrado="Conversa não encontrada.")
+            return ChatResponse(resposta=cumprimento, conversa_id=conversa_id)
+
     if _detectar_pedido_preencher_pei_sozinha(msg_segura):
         resp_autonomia = (
             f"O PEI de **{aluno.nome_aluno}** depende das suas escolhas como professor(a), pois é você quem "
@@ -1119,6 +1192,7 @@ async def post_chat(
         )
         if auditar_resposta_ia(proposta_ia) != proposta_ia:
             return ChatResponse(resposta=auditar_resposta_ia(proposta_ia), conversa_id=conversa_id)
+        proposta_ia = _formatar_resposta_chat(proposta_ia)
         if eh_conversa_em_andamento:
             proposta_ia = _remover_saudacao_inicial(proposta_ia)
         if not pedido_opcoes and "documento" not in proposta_ia.lower():
@@ -1360,7 +1434,7 @@ async def post_chat(
             )
         )
         resposta_ia = (
-            f"Aqui está o documento oficial do **PEI de {nome_aluno_limpo}** em formato `.docx` pronto para download! 📄✨\n\n"
+            f"Aqui está o documento oficial do **PEI de {nome_aluno_limpo}** em formato `.docx` pronto para download.\n\n"
             f"Você pode clicar no arquivo anexado nesta mensagem para baixar e editar o que desejar."
         )
     else:
@@ -1380,16 +1454,41 @@ async def post_chat(
             sistema_chat = PROMPT_SISTEMA_METAMORPHIA + _orientar_conversa(
                 mensagem_base, eh_conversa_em_andamento, bool(fontes_docs)
             )
-        resposta_ia = await gerar_resposta_async(
-            system_prompt=sistema_chat,
-            prompt=prompt.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt,
-            contexto_rag=None if relato else contexto_combinado,
-            fontes_referencia=[] if relato else fontes_docs,
-            formato_referencias="discreto",
-        )
+        async def responder(instrucoes: str) -> str:
+            return await gerar_resposta_async(
+                system_prompt=instrucoes,
+                prompt=prompt.replace(nome_aluno_limpo, "estudante") if nome_aluno_limpo else prompt,
+                contexto_rag=None if relato else contexto_combinado,
+                fontes_referencia=[] if relato else fontes_docs,
+                formato_referencias="discreto",
+            )
+
+        resposta_ia = await responder(sistema_chat)
+        if not relato:
+            detalhado = re.search(r"\b(detalh\w*|aprofund\w*|passo a passo|completo|completa)\b", msg_segura, re.I)
+            extensa = not detalhado and len(resposta_ia.split()) > 210
+            fragil = _inferencia_fragil(resposta_ia)
+            if extensa or fragil:
+                try:
+                    revisada = await responder(sistema_chat + (
+                        "\nREVISÃO DE QUALIDADE: formule uma resposta nova em até 100 palavras. "
+                        "Retire explicações especulativas. Não avalie pela expressão facial ou pelo olhar. "
+                        "Mostre uma ação verificável da própria criança ligada ao objetivo e uma forma de variar a tentativa."
+                    ))
+                    if revisada.strip() and not _inferencia_fragil(revisada) and (fragil or len(revisada.split()) < len(resposta_ia.split())):
+                        resposta_ia = revisada
+                except Exception:
+                    logging.getLogger(__name__).warning("Revisão da resposta indisponível.")
+                if _inferencia_fragil(resposta_ia):
+                    resposta_ia = (
+                        "Uma reação isolada não permite concluir se a criança aprendeu. "
+                        "Repita a tarefa em outro momento e observe o que ela faz com e sem apoio."
+                    )
         if relato:
             resposta_ia = _moderar_relato(msg_segura, resposta_ia)
-        resposta_ia = auditar_resposta_ia(resposta_ia)
+        resposta_ia = _formatar_resposta_chat(auditar_resposta_ia(resposta_ia))
+        if not resposta_ia:
+            resposta_ia = "Não consegui formular a orientação. Pode reformular a pergunta?"
 
     if deve_gerar_arquivo_atividade and not pediu_documento_pei:
         atividade_id_gerada = str(uuid.uuid4())

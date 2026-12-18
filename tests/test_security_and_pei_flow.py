@@ -215,6 +215,18 @@ async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
         )
         assert r_pei.status_code == 200
         d_pei = r_pei.json()
+        for url in (f"http://localhost:8000/AI/pei/aluno/{id_aluno}", f"http://localhost:8001/alunos/{id_aluno}/pei"):
+            lista = await client.get(url, headers=h1)
+            assert lista.status_code == 200
+            assert lista.json()[0]["disciplina"] == "Matemática"
+            assert lista.json()[0]["bimestre"] == 1
+        rotina = "http://localhost:8000/Alunos/rotina/pendencias"
+        ano = int(lista.json()[0]["data"][:4])
+        dados = (await client.get(rotina, headers=h1, params={"ano": ano, "bimestre": 1})).json()
+        assert any(x["id_aluno"] == id_aluno and "matematica" in x["concluidas"] for x in dados)
+        assert (await client.get(rotina, headers=h2, params={"ano": ano, "bimestre": 1})).json() == []
+        outro = (await client.get(rotina, headers=h1, params={"ano": ano, "bimestre": 2})).json()
+        assert all(not x["concluidas"] for x in outro)
         assert d_pei["pei_feito"] is True
         assert d_pei["perfil_atualizado"]
         pei_id = d_pei["pei_id"]
@@ -251,6 +263,32 @@ async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
             f"http://localhost:8001/conversas/{r_c2.json()['conversa_id']}", headers=h1
         )
         assert historico.status_code == 200 and historico.json()["mensagens"]
+
+        cid = r_c2.json()["conversa_id"]
+        favoritos = "http://localhost:8000/Alunos/rotina/favoritos"
+        dados = {"id_aluno": id_aluno, "conversa_id": cid, "texto": r_c2.json()["resposta"]}
+        for _ in range(2):
+            assert (await client.put(favoritos, json=dados, headers=h1)).status_code == 200
+        itens = (await client.get(favoritos, headers=h1)).json()
+        assert len(itens) == 1 and itens[0]["texto"] == dados["texto"]
+        assert (await client.get(favoritos, headers=h2)).json() == []
+        assert (await client.put(favoritos, json=dados, headers=h2)).status_code == 403
+        assert (await client.delete(f"{favoritos}/{itens[0]['id']}", headers=h1)).status_code == 204
+        assert (await client.get(favoritos, headers=h1)).json() == []
+        total = len(historico.json()["mensagens"])
+        for msg, inicio in [("oii", "Oi!"), ("Muito obrigada 😊", "Por nada")]:
+            retorno = await client.post(
+                f"http://localhost:8000/AI/chat/aluno/{id_aluno}",
+                headers=h1, json={"mensagem":msg, "conversa_id":cid},
+            )
+            assert retorno.status_code == 200
+            assert retorno.json()["resposta"].startswith(inicio)
+            assert retorno.json()["perfil_atualizado"] is None
+            total += 2
+            conversa = await client.get(f"http://localhost:8001/conversas/{cid}", headers=h1)
+            assert len(conversa.json()["mensagens"]) == total
+        depois = await client.get(f"http://localhost:8000/Alunos/{id_aluno}", headers=h1)
+        assert depois.json()["perfil_ia"] == perfil.json()["perfil_ia"]
 
         # O gateway devolve a orientação ao docente sem gravar a entrada recusada.
         rejeitada = await client.post(
@@ -1102,6 +1140,18 @@ async def test_pei_disponivel_antes_do_storage(apps_e_clientes, monkeypatch):
     import base64
     from services import storage
     ctx = apps_e_clientes
+    from api.routes import pei
+    from unittest.mock import AsyncMock
+    from api.routes import dashboard_aluno
+    sintese = AsyncMock(wraps=dashboard_aluno.gerar_contexto_sintetizado_aluno)
+    indexar = AsyncMock()
+    monkeypatch.setattr(dashboard_aluno, "gerar_contexto_sintetizado_aluno", sintese)
+    monkeypatch.setattr(pei, "indexar_contexto_aluno_pgvector", indexar)
+    obter_turma = AsyncMock(wraps=pei.obter_turma)
+    monkeypatch.setattr(pei, "obter_turma", obter_turma)
+    consultas = []
+    monkeypatch.setattr(pei, "_buscar_habilidades_curriculares",
+                        lambda disciplina, ano, contexto: consultas.append(contexto) or [])
     enviados = []
     def enviar(chave, dados, mime):
         time.sleep(1)
@@ -1116,10 +1166,18 @@ async def test_pei_disponivel_antes_do_storage(apps_e_clientes, monkeypatch):
     async with ctx["client_cls"]() as cliente:
         inicio = time.perf_counter()
         resposta = await cliente.post(url, headers=headers, json={
+            "nome_professor_regente":"Mariana Ficticia",
             "componente_curricular":"Matemática",
             "respostas":[{"numero_pergunta_geral":1,"pergunta":"O que consegue fazer?",
-                          "resposta":"Soma com material concreto."}]})
+                          "resposta":"Lucas Silva soma com material concreto."}]})
         resposta.raise_for_status()
+        assert obter_turma.await_count == 1
+        assert consultas and "Lucas" not in consultas[0] and "material concreto" in consultas[0]
+        assert "Mariana Ficticia" in resposta.json()["documento_gerado"]
+        for enviado in (sintese.await_args.kwargs["contexto_pei"], " ".join(indexar.await_args.kwargs["textos"])):
+            assert "Mariana Ficticia" not in enviado
+            assert "Lucas Silva" not in enviado
+            assert "material concreto" in enviado
         print("TEMPO_PEI_MS", round((time.perf_counter()-inicio)*1000))
         dados = resposta.json()
         doc = base64.b64decode(dados["documento_docx_base64"])
@@ -1187,3 +1245,69 @@ async def test_sugestao_personalizada(apps_e_clientes, monkeypatch):
             pedido["observacao"]=""
             assert (await client.post(url,headers=headers,json=pedido)).status_code==422
             assert len(prompts)==1
+
+
+def test_pei_reutiliza_apenas_modelo_sem_misturar_documentos(monkeypatch, tmp_path):
+    import shutil
+    from api.routes import pei
+    modelo = tmp_path / "base.docx"
+    shutil.copyfile(pei._localizar_modelo_docx(), modelo)
+    monkeypatch.setattr(pei, "_localizar_modelo_docx", lambda: modelo)
+    leituras = []
+    abrir = zipfile.ZipFile.__init__
+    def contar(self, arquivo, *args, **kwargs):
+        if arquivo == modelo:
+            leituras.append(arquivo)
+        abrir(self, arquivo, *args, **kwargs)
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", contar)
+    def criar(nome):
+        doc = pei.montar_docx_pei(nome, {i: f"Registro exclusivo {nome}" for i in range(1,5)})
+        with zipfile.ZipFile(io.BytesIO(doc)) as pacote:
+            assert pacote.testzip() is None
+            assert pacote.namelist().count("word/document.xml") == 1
+            return pacote.read("word/document.xml").decode()
+    a, b = criar("TesteAlfa"), criar("TesteBeta")
+    assert "TesteAlfa" in a and "TesteBeta" not in a
+    assert "TesteBeta" in b and "TesteAlfa" not in b
+    assert len(leituras) == 1
+
+
+def test_pei_recusa_quatro_secoes_duplicadas(monkeypatch):
+    from api.routes import pei
+    from types import SimpleNamespace
+    import json
+    monkeypatch.setattr(pei,"get_settings",lambda:SimpleNamespace(LLM_PROVIDER="gemini"))
+    monkeypatch.setattr(pei,"gerar_resposta",lambda **kw:json.dumps({
+        str(i): "O estudante terá apoio individual na atividade." for i in range(1,5)
+    }))
+    with pytest.raises(pei.LLMIndisponivelError):
+        pei.gerar_respostas_gerais_pei("Estudante",8,"Outro","Conta objetos.",[])
+
+
+@pytest.mark.asyncio
+async def test_rascunho_pei_privado_com_controle_de_versao(apps_e_clientes):
+    ctx = apps_e_clientes
+    url = f"http://localhost:8000/Alunos/{ctx['id_aluno']}/rascunho-pei"
+    h = {"Authorization": f"Bearer {ctx['tok1']}"}
+    db = ctx["db_database"]
+    with db.Session(db.engine) as sessao:
+        externo = db.Usuario(nome_usuario="Externo", email_usuario="externo-rascunho@example.org", tipo_usuario="normal")
+        sessao.add(externo)
+        sessao.commit()
+        token = ctx["db_security"].criar_access_token(
+            ctx["obter_claims"](sessao, externo), timedelta(minutes=10)
+        )
+    outro = {"Authorization": f"Bearer {token}"}
+    filtro = {"disciplina": "Matemática", "bimestre": 1}
+    dados = {"conteudo": {"respostas": {"q1": {"freeText": "Usa blocos"}}}, "versao": 0}
+    async with ctx["client_cls"]() as client:
+        async def salvar():
+            return await client.put(url, params=filtro, headers=h, json=dados)
+        assert (await salvar()).status_code == 200
+        assert (await salvar()).status_code == 409
+        assert (await client.get(url, params=filtro, headers=outro)).status_code == 403
+        assert (await client.get(url, params={**filtro, "bimestre": 2}, headers=h)).json() is None
+        registro = (await client.get(url, params=filtro, headers=h)).json()
+        assert registro["conteudo"] == dados["conteudo"]
+        assert (await client.delete(url, params={**filtro, "versao": registro["versao"]}, headers=h)).status_code == 204
+        assert (await client.get(url, params=filtro, headers=h)).json() is None

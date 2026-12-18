@@ -103,6 +103,8 @@ async def test_endpoints_recusam_trabalho_escolar_sem_chamar_llm(monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         for mensagem in [
             "Como ensinar um aluno do terceiro ano a aprender derivada e integrais?",
+            "Oii, programe um jogo em Python para a turma.",
+            "Bom dia! Como ensinar derivadas e integrais no terceiro ano?",
             "Programe um jogo em Python para a turma.",
         ]:
             for rota in ["/alunos/1/chat", "/alunos/1/adaptar-atividade"]:

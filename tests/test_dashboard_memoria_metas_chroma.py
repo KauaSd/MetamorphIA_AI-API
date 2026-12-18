@@ -306,3 +306,20 @@ def test_chat_bg_marca_meta_atingida_e_repassa_para_a_sintese(monkeypatch):
 
     assert metas_persistidas["metas"][1]["status"] == "atingida"
     assert aluno_recebido_pela_sintese["aluno"].metas_bimestre[1]["status"] == "atingida"
+
+
+def test_cliente_chroma_inicializa_uma_vez_por_diretorio(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from memoria import chroma_client
+    import time
+    aberturas = []
+    def abrir(path):
+        time.sleep(.03)
+        aberturas.append(path)
+        return object()
+    monkeypatch.setattr(chroma_client.chromadb, "PersistentClient", abrir)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        clientes = list(pool.map(chroma_client.obter_cliente_chroma, [str(tmp_path)] * 8))
+    assert len(aberturas) == 1
+    assert all(c is clientes[0] for c in clientes)
+    assert chroma_client.obter_cliente_chroma(str(tmp_path/"outro")) is not clientes[0]

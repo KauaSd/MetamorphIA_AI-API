@@ -8,6 +8,8 @@ exclusivamente no banco relacional (API-DB) e no Supabase Storage.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
+from threading import Lock
 from pathlib import Path
 from typing import Optional
 
@@ -34,11 +36,20 @@ def verificar_acervo_documentos(persist_directory: Optional[str] = None) -> int:
         return -1
 
 
-def obter_cliente_chroma(persist_directory: Optional[str] = None) -> chromadb.PersistentClient:
-    """Abre ou cria o cliente ChromaDB persistente no caminho configurado."""
-    caminho = Path(persist_directory or get_settings().CHROMA_PATH)
+_abertura = Lock()
+
+
+@lru_cache(maxsize=4)
+def _abrir_cliente(caminho: Path):
     caminho.mkdir(parents=True, exist_ok=True)
     return chromadb.PersistentClient(path=str(caminho))
+
+
+def obter_cliente_chroma(persist_directory: Optional[str] = None) -> chromadb.PersistentClient:
+    """Evita inicializações concorrentes do mesmo acervo dentro do processo."""
+    caminho = Path(persist_directory or get_settings().CHROMA_PATH).resolve()
+    with _abertura:
+        return _abrir_cliente(caminho)
 
 
 def obter_colecao_documentos(persist_directory: Optional[str] = None):

@@ -164,6 +164,18 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
         return []
 
     async def fake_gerar_resposta(**kwargs):
+        if kwargs["prompt"].endswith("Como avaliar a contagem com blocos?"):
+            if "REVISÃO DE QUALIDADE" in kwargs["system_prompt"]:
+                raise TimeoutError()
+            return "O olhar confirma que ele sabe contar."
+        if kwargs["prompt"].endswith("Como avaliar a contagem de peças?"):
+            if "REVISÃO DE QUALIDADE" in kwargs["system_prompt"]:
+                return "Peça três peças e observe se ele separa a quantidade pedida."
+            return "Se ele acompanhar o seu apontar com o olhar, isso já indica uma compreensão importante."
+        if kwargs["prompt"].endswith("A carinha triste mostra que não aprendeu a contar?"):
+            return "A carinha triste indica que ele não aprendeu a contar."
+        if kwargs["prompt"].endswith("Como adaptar a contagem em três passos?"):
+            return "🎯 **Contagem**\n\n1️⃣ Conte 1️⃣ → 2️⃣ → 3️⃣.\n2️⃣ Compare 3 × 2 e 5 + 1. 👩🏽‍🏫\n3️⃣ Faça uma pausa. ✨"
         if kwargs["prompt"] == "Ela conseguiu com uma pista.":
             return "Que vitória maravilhosa! Ela já domina tudo sozinha!"
         estilos.append(kwargs["system_prompt"])
@@ -211,7 +223,13 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
     assert "Estávamos falando de multiplicação." in prompts_recebidos[0]
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        for mensagem in ["Crie uma atividade de multiplicação com hélices.", "E se eu só tiver papel na aula?"]:
+        for mensagem in [
+            "Oii, pode me ajudar com contagem?",
+            "Bom dia! Como adaptar a leitura?",
+            "Obrigada! Como avaliar a leitura?",
+            "Crie uma atividade de multiplicação com hélices.",
+            "E se eu só tiver papel na aula?",
+        ]:
             r = await client.post("/alunos/1/chat", json={"mensagem":mensagem, "conversa_id":"conv-serie"})
             assert r.status_code == 200
             assert not r.json().get("opcoes_adaptacao")
@@ -252,6 +270,19 @@ async def test_serie_da_turma_enriquece_busca_vetorial_e_prompt(monkeypatch):
         texto = relato.json()["resposta"].lower()
         assert "pista" in texto
         assert not any(t in texto for t in ("vitória", "maravilhosa", "domina", "sozinha", "!"))
+        passos = await client.post("/alunos/1/chat", json={
+            "mensagem":"Como adaptar a contagem em três passos?", "conversa_id":"conv-serie",
+        })
+        assert passos.json()["resposta"] == (
+            "**Contagem**\n\n1. Conte 1 → 2 → 3.\n2. Compare 3 × 2 e 5 + 1.\n3. Faça uma pausa."
+        )
+        for pergunta, esperado in [
+            ("Como avaliar a contagem de peças?", "separa a quantidade"),
+            ("Como avaliar a contagem com blocos?", "não permite concluir"),
+            ("A carinha triste mostra que não aprendeu a contar?", "não permite concluir"),
+        ]:
+            aval = await client.post("/alunos/1/chat", json={"mensagem":pergunta, "conversa_id":"conv-serie"})
+            assert esperado in aval.json()["resposta"]
         modelos = await client.post("/alunos/1/chat", json={
             "mensagem":"Mostre modelos para adaptar a atividade de matemática.",
             "modo_adaptacao":"template", "conversa_id":"conv-modelos",
@@ -272,3 +303,46 @@ def test_gemini_separa_instrucoes_do_texto_do_professor(monkeypatch):
     llm_client._gerar_via_gemini("Só tenho papel.", "teste", "teste", system_prompt="Respeite os materiais.")
     assert chamadas[0]["contents"] == "Só tenho papel."
     assert chamadas[0]["config"]["system_instruction"] == "Respeite os materiais."
+
+
+@pytest.mark.parametrize("mensagem", [
+    "oii", " OIII!!! ", "Olá, tudo bem?", "Oi 👋🏽", "bom dia!", "Boa tarde",
+    "Boa noite!", "E aí?", "oi, bom dia!", "👋", "Olaaa", "oii, pode me ajudar?", "Olá 😊", "Bom dia, tudo certo?",
+])
+async def test_saudacao_isolada_nao_inicia_atividade(monkeypatch, mensagem):
+    from api.routes import chat
+    from unittest.mock import AsyncMock, Mock
+
+    aluno = _fake_aluno()
+    aluno.perfil_ia = "Gosta de hélices. Trabalhar contagem até cinco."
+    monkeypatch.setattr(chat, "obter_aluno", AsyncMock(return_value=aluno))
+    gravar = AsyncMock()
+    monkeypatch.setattr(chat, "registrar_turno_conversa_db", gravar)
+    buscas = {
+        "obter_mensagens_conversa_db": AsyncMock(return_value=[]),
+        "buscar_contexto_vetorial_aluno": AsyncMock(return_value={"trechos":[]}),
+        "buscar_documentos_referencia": Mock(return_value=[]),
+        "gerar_resposta_async": AsyncMock(return_value="Plano de aula"),
+        "_executar_pos_processamento_chat_bg": AsyncMock(),
+    }
+    for nome, funcao in buscas.items():
+        monkeypatch.setattr(chat, nome, funcao)
+    app = FastAPI()
+    app.include_router(chat.router)
+    app.dependency_overrides[verificar_token_jwt] = lambda: {
+        "sub":"1","id_prof":1,"tipo_usuario":"normal","pode_chat":True,"nome_prof":"Docente"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+        for gateway in (True, False):
+            r = await client.post("/alunos/1/chat", json={
+                "mensagem":mensagem, "persistido_pelo_gateway":gateway,
+                "conversa_id":"existente", "modo_revisao_pei":not gateway,
+            })
+            assert r.status_code == 200
+            dados = r.json()
+            assert dados["conversa_id"] == "existente"
+            assert "ajudar" in dados["resposta"] and len(dados["resposta"]) < 90
+            assert not dados.get("perfil_atualizado")
+            assert not dados.get("opcoes_adaptacao")
+            assert gravar.await_count == int(not gateway)
+    for funcao in buscas.values():
+        funcao.assert_not_called()
