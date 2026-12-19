@@ -68,7 +68,10 @@ async def test_conversa_existente_ainda_busca_e_envia_documentos_ao_modelo(monke
         return [{"role": "user", "conteudo": "Estávamos falando de frações."}]
 
     async def fake_vetores(*_args, **_kwargs):
-        return {"trechos": [], "disciplinas_pei": []}
+        return {"trechos": [
+            {"texto":"Com apoio de blocos.", "origem":"relato_chat", "registrado_em":"2025-10-01T10:00:00Z"},
+            {"texto":"Já conta sem os blocos.", "origem":"relato_chat", "registrado_em":"2026-03-02T11:00:00Z"},
+        ], "disciplinas_pei": []}
 
     def fake_buscar_docs(query: str, n_results: int = 4):
         chamadas_docs.append({"query": query, "n_results": n_results})
@@ -121,6 +124,7 @@ async def test_conversa_existente_ainda_busca_e_envia_documentos_ao_modelo(monke
     contexto = contextos_recebidos[0] or ""
     assert "DOCUMENTOS DE REFERÊNCIA" in contexto
     assert "DUA 3.0" in contexto
+    assert contexto.index("2026-03-02") < contexto.index("2025-10-01")
     assert "representação visual e material concreto" in contexto
 
 
@@ -346,3 +350,85 @@ async def test_saudacao_isolada_nao_inicia_atividade(monkeypatch, mensagem):
             assert gravar.await_count == int(not gateway)
     for funcao in buscas.values():
         funcao.assert_not_called()
+
+
+@pytest.fixture
+def conversa_conquista(monkeypatch):
+    from api.routes import chat as chat_route
+    from unittest.mock import AsyncMock, Mock
+    aluno = _fake_aluno()
+    aluno.nome_aluno = "Gustavo"
+    aluno.perfil_ia = "Trabalhar contagem e subtrações simples."
+    monkeypatch.setattr(chat_route, "obter_aluno", AsyncMock(return_value=aluno))
+    monkeypatch.setattr(chat_route, "buscar_contexto_vetorial_aluno", AsyncMock(return_value={"trechos":[]}))
+    monkeypatch.setattr(chat_route, "buscar_documentos_referencia", Mock(return_value=[]))
+    monkeypatch.setattr(chat_route, "_executar_pos_processamento_chat_bg", AsyncMock())
+    modelo = AsyncMock(return_value="Monte duas caixas e trabalhe multiplicação.")
+    monkeypatch.setattr(chat_route, "gerar_resposta_async", modelo)
+    app = FastAPI()
+    app.include_router(chat_route.router)
+    app.dependency_overrides[verificar_token_jwt] = lambda: {
+        "sub":"1", "id_prof":1, "tipo_usuario":"normal", "pode_chat":True, "nome_prof":"Docente"}
+
+    async def enviar(mensagem, historico=None):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            r = await client.post("/alunos/1/chat", json={
+                "mensagem": mensagem, "conversa_id":"progresso", "historico":historico or [],
+                "persistido_pelo_gateway": True,
+            })
+            assert r.status_code == 200, r.text
+            return r.json()["resposta"].lower()
+    return enviar, modelo
+
+
+async def test_conquista_declarada_nao_vira_avaliacao(conversa_conquista):
+    enviar, _ = conversa_conquista
+    resposta = await enviar("gustavo ja coneugue Realizar subtrações simples")
+    assert "subtrações simples" in resposta
+    assert not any(p in resposta for p in ("teste", "monte", "fones", "multiplica", "sem ajuda", "?"))
+
+
+async def test_conquista_corrigida_retoma_so_o_que_o_docente_disse(conversa_conquista):
+    enviar, _ = conversa_conquista
+    resposta = await enviar("mas ele ja consegue", [
+        {"role":"user", "conteudo":"gustavo ja coneugue Realizar subtrações simples"},
+        {"role":"assistant", "conteudo":"Teste prático: prepare duas caixas, use fones e observe se retira três fichas."},
+    ])
+    assert "subtrações simples" in resposta
+    assert not any(p in resposta for p in ("multiplica", "caixas", "fones", "sem ajuda", "monte", "?"))
+
+
+@pytest.mark.parametrize("mensagem, trecho", [
+    ("Gustavo já consegue realizar subtrações simples com apoio visual.", "com apoio visual"),
+    ("Ela já sabe ler frases curtas!", "ler frases curtas"),
+    ("Ele já faz subtrações simples", "subtrações simples"),
+    ("O aluno já consegue subtrair com uma pista", "com uma pista"),
+    ("Gustavo já resolve problemas de adição", "problemas de adição"),
+])
+async def test_conquista_preserva_descricao_e_apoio(conversa_conquista, mensagem, trecho):
+    enviar, modelo = conversa_conquista
+    resposta = await enviar(mensagem)
+    assert trecho in resposta
+    assert "sozinho" not in resposta and "sem apoio" not in resposta
+    modelo.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mensagem", [
+    "Gustavo já consegue realizar subtrações simples. O que proponho agora?",
+    "Gustavo já consegue realizar subtrações simples mas ainda erra com dezenas",
+    "Gustavo ainda não consegue subtrair",
+    "Gustavo já consegue subtrair?",
+    "Gustavo já consegue resolver subtrações e quero uma atividade de revisão",
+])
+async def test_conquista_nao_intercepta_pergunta_ou_ressalva(conversa_conquista, mensagem):
+    enviar, modelo = conversa_conquista
+    resposta = await enviar(mensagem, [{"role":"user", "conteudo":"Falamos de Matemática."}])
+    assert "vale destacar essa conquista" not in resposta
+    assert modelo.await_count >= 1
+
+
+async def test_conquista_correcao_sem_contexto_nao_inventa_a_habilidade(conversa_conquista):
+    enviar, modelo = conversa_conquista
+    resposta = await enviar("Mas ele já consegue!", [{"role":"assistant","conteudo":"Vamos multiplicar."}])
+    assert "multiplica" not in resposta
+    modelo.assert_not_awaited()

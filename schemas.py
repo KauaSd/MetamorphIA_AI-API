@@ -99,7 +99,14 @@ class AnaliseEntradaTeste(BaseModel):
     latencia_analisador_ms: Optional[float] = None
 
 
+class PerguntaMeta(BaseModel):
+    titulo: str
+    pergunta: str
+    opcoes: list[str]
+
+
 class ChatResponse(BaseModel):
+    pergunta_meta: Optional[PerguntaMeta] = None
     descartar_entrada: bool = False
     resposta: str
     conversa_id: str

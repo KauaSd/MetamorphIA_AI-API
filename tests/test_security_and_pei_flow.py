@@ -102,6 +102,7 @@ def apps_e_clientes():
         u2 = sess.get(db_database.Usuario, r2["id_usuario"])
         t1 = db_database.Turma(
             nome_turma="5º Ano A",
+            disciplinas_json='["Matemática"]',
             fk_Escola_id_escola=r1["id_escola_inicial"],
             id_prof=u1.id_usuario,
         )
@@ -155,7 +156,7 @@ def janela_de_limites_por_cenario(apps_e_clientes):
     apps_e_clientes["db_security"].limiter.reset()
 
 
-async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
+async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes, monkeypatch):
     ctx = apps_e_clientes
     id_aluno = ctx["id_aluno"]
     h1 = {"Authorization": f"Bearer {ctx['tok1']}"}
@@ -198,6 +199,15 @@ async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
         assert len(r_ini_2.json()["perguntas"]) == 4
 
         # 4. Concluir PEI gera .docx no storage + perfil_ia + validade de 60 dias
+        from datetime import datetime as Relogio
+        from api.routes import pei as rota_pei
+
+        class AnoSeguinte(Relogio):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2027, 2, 15, 10, tzinfo=tz)
+
+        monkeypatch.setattr(rota_pei, "datetime", AnoSeguinte)
         r_pei = await client.post(
             f"http://localhost:8000/AI/pei/aluno/{id_aluno}",
             json={
@@ -215,6 +225,8 @@ async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
         )
         assert r_pei.status_code == 200
         d_pei = r_pei.json()
+        assert d_pei["arquivo_nome"].endswith("_2027.docx")
+        monkeypatch.setattr(rota_pei, "datetime", Relogio)
         for url in (f"http://localhost:8000/AI/pei/aluno/{id_aluno}", f"http://localhost:8001/alunos/{id_aluno}/pei"):
             lista = await client.get(url, headers=h1)
             assert lista.status_code == 200
@@ -299,6 +311,45 @@ async def test_jornada_pei_chat_memoria_e_expiracao(apps_e_clientes):
         banco = ctx["db_database"]
         with banco.Session(banco.engine) as sess:
             assert sess.get(banco.conversas, rejeitada.json()["conversa_id"]) is None
+
+        # A meta informada precisa estar visível já na primeira consulta após o chat.
+        metas = [
+            {"id": "m1", "titulo": "Reconhecimento de numerais 0–10", "status": "atingida"},
+            {"id": "m2", "titulo": "Realizar subtrações simples com apoio visual/tátil", "status": "a_iniciar"},
+        ]
+        base = f"http://localhost:8000/Alunos/{id_aluno}"
+        for url_chat in (f"http://localhost:8000/AI/chat/aluno/{id_aluno}",
+                         f"http://localhost:8001/alunos/{id_aluno}/chat"):
+            salvo = await client.patch(base + "/descricao", headers=h1, json={"metas_bimestre": metas})
+            salvo.raise_for_status()
+            retorno = await client.post(url_chat, headers=h1, json={
+                "mensagem": "A meta 2 foi atingida. Ele já consegue realizar subtrações simples com apoio visual."})
+            assert retorno.status_code == 200, retorno.text
+            assert retorno.json()["metas_bimestre"] == [metas[0], {**metas[1], "status":"atingida"}]
+            painel = await client.get(f"http://localhost:8000/AI/dashboard/aluno/{id_aluno}", headers=h1)
+            assert painel.status_code == 200
+            atual = (await client.get(base, headers=h1)).json()
+            assert atual["metas_bimestre"] == retorno.json()["metas_bimestre"], url_chat
+            assert painel.json()["metas_bimestre"] == retorno.json()["metas_bimestre"], painel.json()["peis_por_disciplina"]
+
+        for escolha, esperado in [
+            ("Atingida com apoio visual ou tátil", "atingida"),
+            ("Ele fez sozinho.", "atingida"),
+            ("Ainda em progresso", "em_progresso"),
+            ("Pular", "a_iniciar"),
+        ]:
+            (await client.patch(base + "/descricao", headers=h1, json={"metas_bimestre":metas})).raise_for_status()
+            chat_url = f"http://localhost:8000/AI/chat/aluno/{id_aluno}"
+            pergunta = await client.post(chat_url, headers=h1, json={
+                "mensagem":"lucas ja coneugue Realizar subtrações simples"})
+            pergunta.raise_for_status()
+            assert pergunta.json()["pergunta_meta"]["titulo"] == metas[1]["titulo"]
+            assert (await client.get(base, headers=h1)).json()["metas_bimestre"] == metas
+            resposta = await client.post(chat_url, headers=h1, json={
+                "mensagem":escolha, "conversa_id":pergunta.json()["conversa_id"]})
+            resposta.raise_for_status()
+            dashboard = (await client.get(f"http://localhost:8000/AI/dashboard/aluno/{id_aluno}",headers=h1)).json()
+            assert dashboard["metas_bimestre"] == [metas[0], {**metas[1],"status":esperado}], escolha
 
         # 6. Renovação de PEI não pede descrição inicial novamente
         r_ini_renov = await client.post(
@@ -818,6 +869,9 @@ async def test_acompanhamento_preserva_observacoes_por_bimestre(apps_e_clientes)
                 "observacao": texto, "sugestao": "Usar material concreto" if bimestre == 2 else None,
             })
             registro.raise_for_status()
+        alunos = (await client.get("http://localhost:8000/Alunos", headers=titular)).json()
+        aluno = next(a for a in alunos if a["id_aluno"] == ctx["id_aluno"])
+        assert aluno["ultima_atividade"] == registro.json()["criado_em"]
         lista = (await client.get(url, headers=titular)).json()
         assert [(r["bimestre"], r["observacao"], r["sugestao"]) for r in lista] == [
             (2, "Com pistas", "Usar material concreto"), (1, "Com apoio", None),
@@ -1272,13 +1326,15 @@ def test_pei_reutiliza_apenas_modelo_sem_misturar_documentos(monkeypatch, tmp_pa
     assert len(leituras) == 1
 
 
-def test_pei_recusa_quatro_secoes_duplicadas(monkeypatch):
+@pytest.mark.parametrize("repetidas", [2, 4])
+def test_pei_recusa_secoes_duplicadas(monkeypatch, repetidas):
     from api.routes import pei
     from types import SimpleNamespace
     import json
     monkeypatch.setattr(pei,"get_settings",lambda:SimpleNamespace(LLM_PROVIDER="gemini"))
     monkeypatch.setattr(pei,"gerar_resposta",lambda **kw:json.dumps({
-        str(i): "O estudante terá apoio individual na atividade." for i in range(1,5)
+        str(i): ("O estudante terá apoio individual na atividade." if i <= repetidas
+                 else f"Para o objetivo {i}, ofereça material concreto.") for i in range(1,5)
     }))
     with pytest.raises(pei.LLMIndisponivelError):
         pei.gerar_respostas_gerais_pei("Estudante",8,"Outro","Conta objetos.",[])
@@ -1298,16 +1354,41 @@ async def test_rascunho_pei_privado_com_controle_de_versao(apps_e_clientes):
             ctx["obter_claims"](sessao, externo), timedelta(minutes=10)
         )
     outro = {"Authorization": f"Bearer {token}"}
-    filtro = {"disciplina": "Matemática", "bimestre": 1}
+    filtro = {"disciplina": "Matemática", "bimestre": 1, "ano": 2026}
     dados = {"conteudo": {"respostas": {"q1": {"freeText": "Usa blocos"}}}, "versao": 0}
     async with ctx["client_cls"]() as client:
         async def salvar():
             return await client.put(url, params=filtro, headers=h, json=dados)
         assert (await salvar()).status_code == 200
         assert (await salvar()).status_code == 409
+        proximo = {**filtro, "ano": 2027}
+        assert (await client.get(url, params=proximo, headers=h)).json() is None
+        assert (await client.put(url, params=proximo, headers=h, json=dados)).status_code == 200
+        rotina = "http://localhost:8000/Alunos/rotina/pendencias"
+        antigas = (await client.get(rotina, params={"ano": 2025, "bimestre": 1}, headers=h)).json()
+        assert all(not item["rascunhos"] for item in antigas)
+        assert (await client.delete(url, params={**proximo, "versao": 1}, headers=h)).status_code == 204
         assert (await client.get(url, params=filtro, headers=outro)).status_code == 403
         assert (await client.get(url, params={**filtro, "bimestre": 2}, headers=h)).json() is None
         registro = (await client.get(url, params=filtro, headers=h)).json()
         assert registro["conteudo"] == dados["conteudo"]
         assert (await client.delete(url, params={**filtro, "versao": registro["versao"]}, headers=h)).status_code == 204
         assert (await client.get(url, params=filtro, headers=h)).json() is None
+
+
+def test_migracao_rascunho_legado_preserva_conteudo_e_versao(apps_e_clientes):
+    db = apps_e_clientes["db_database"]
+    with db.create_engine("sqlite://").begin() as conn:
+        eng = conn.engine
+        conn.exec_driver_sql("""CREATE TABLE rascunho_pei (
+            id_aluno INTEGER, id_prof INTEGER, disciplina TEXT, bimestre INTEGER,
+            conteudo TEXT, versao INTEGER, PRIMARY KEY (id_aluno,id_prof,disciplina,bimestre)
+        )""")
+        conn.exec_driver_sql("INSERT INTO rascunho_pei VALUES (1,2,'arte',3,'rascunho original',4)")
+    db._migrar_rascunhos_anuais(eng)
+    db._migrar_rascunhos_anuais(eng)
+    with eng.begin() as conn:
+        assert conn.exec_driver_sql("SELECT ano, conteudo, versao FROM rascunho_pei").all() == [
+            (2026, "rascunho original", 4)]
+        conn.exec_driver_sql("INSERT INTO rascunho_pei VALUES (2027,1,2,'arte',3,'texto novo',1)")
+    eng.dispose()

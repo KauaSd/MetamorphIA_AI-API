@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -827,7 +827,7 @@ def gerar_respostas_gerais_pei(
             f"ATENÇÃO: o norteamento acima orienta apenas COMO organizar e conectar as ideias. A matéria-prima concreta (habilidades, conteúdos, recursos, instrumentos e atividades) deve vir exclusivamente das respostas do professor e do contexto real do estudante. PROIBIDO acrescentar qualquer item que não tenha sido escolhido/digitado pelo professor.\n\n"
             "Diferencie a situação observada da intervenção planejada. Relate no presente apenas o que "
             "o professor já observou. Para ações futuras, explicite o apoio e a finalidade sem prometer progresso. "
-            "Na avaliação, relacione a ação observável ao objetivo e ao apoio oferecido. Não trate hesitação, "
+            "Antes de finalizar, confira se cada objetivo parte de uma habilidade ou dificuldade relatada, se a estratégia trabalha esse objetivo e se a avaliação mede essa mesma ação. Não atribua resultados futuros ao estudante. Na avaliação, relacione a ação observável ao objetivo e ao apoio oferecido. Não trate hesitação, "
             "olhar ou expressão emocional como prova de aprendizagem. Não invente prazos, percentuais ou diagnósticos. "
             "Cada seção deve cumprir sua função, sem repetir parágrafos. Use linguagem escolar clara, sem emojis.\n"
             f"DIRETRIZ DE CENTRALIDADE NAS RESPOSTAS DO PROFESSOR:\n"
@@ -866,8 +866,7 @@ def gerar_respostas_gerais_pei(
         fim = texto_ia.rfind("}")
         if ini == -1 or fim == -1 or fim <= ini:
             logger.error(
-                "PEI: a IA não retornou JSON para as respostas gerais (aluno=%s).",
-                nome_aluno,
+                "PEI: a IA não retornou JSON para as respostas gerais.",
             )
             raise LLMIndisponivelError(
                 "A IA não retornou as respostas do PEI em formato válido. Tente novamente."
@@ -900,17 +899,16 @@ def gerar_respostas_gerais_pei(
         faltando = [num for num in (1, 2, 3, 4) if num not in respostas_ia]
         if faltando:
             logger.error(
-                "PEI: IA retornou seções incompletas %s para o aluno %s.",
+                "PEI: IA retornou seções incompletas %s.",
                 faltando,
-                nome_aluno,
             )
             raise LLMIndisponivelError(
                 "A IA não retornou todas as respostas do PEI. Tente novamente."
             )
 
-        if len({texto.casefold() for texto in respostas_ia.values()}) == 1:
+        if len({" ".join(texto.casefold().split()) for texto in respostas_ia.values()}) < 4:
             raise LLMIndisponivelError(
-                "A IA repetiu a mesma resposta nas quatro seções do PEI. Tente novamente."
+                "A IA repetiu o conteúdo em mais de uma seção do PEI. Tente novamente."
             )
         return respostas_ia
 
@@ -1347,7 +1345,7 @@ async def _processar_criacao_pei(
     nome_arquivo_seguro = "".join(
         c if c.isalnum() or c in ("_", "-") else "_" for c in nome_aluno_limpo
     ).strip("_") or f"aluno_{id_aluno}"
-    arquivo_nome = f"PEI_{nome_arquivo_seguro}_{bimestre}Bim_2026.docx"
+    arquivo_nome = f"PEI_{nome_arquivo_seguro}_{bimestre}Bim_{datetime.now(timezone(timedelta(hours=-3))).year}.docx"
     docx_b64 = base64.b64encode(docx_bytes).decode("ascii")
     pei_valido_ate: Optional[str] = None
 
@@ -1579,7 +1577,7 @@ async def importar_pei_arquivo(
     pei_id = str(uuid.uuid4())
     data_iso = datetime.now(timezone.utc).isoformat()
     nome_seguro = "".join(c if c.isalnum() else "_" for c in nome_aluno_limpo).strip("_") or f"aluno_{id_aluno}"
-    arquivo_nome = f"PEI_{nome_seguro}_{bimestre}Bim_2026.docx"
+    arquivo_nome = f"PEI_{nome_seguro}_{bimestre}Bim_{datetime.now(timezone(timedelta(hours=-3))).year}.docx"
     docx_b64 = base64.b64encode(docx_bytes).decode("ascii")
     pei_valido_ate: Optional[str] = None
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 import logging
 import uuid
@@ -103,6 +103,98 @@ _TERMOS_PEDIDO_ATIVIDADE = (
     "preciso de uma atividade",
     "me ajude com uma atividade",
 )
+
+
+def _habilidade_relatada(texto: str, nome: str) -> str | None:
+    """Reconhece uma conquista afirmada, sem transformar perguntas ou ressalvas em progresso."""
+    texto = " ".join(texto.split()).rstrip(".! ")
+    if not texto or len(texto) > 180 or "?" in texto:
+        return None
+    sujeito = r"ele|ela|o aluno|a aluna|a criança|o estudante|a estudante"
+    if nome.strip():
+        sujeito += rf"|(?:[oa] )?{re.escape(nome.strip())}|(?:[oa] )?{re.escape(nome.split()[0])}"
+    # Normaliza apenas o verbo logo após o sujeito. "Já faz" não inclui pedidos.
+    direto = re.fullmatch(
+        rf"(?:(?:hoje|agora)[, ]+)?({sujeito}) j[aá] (faz|resolve|realiza|lê|escreve|soma|subtrai|conta) (.+)",
+        texto, re.I,
+    )
+    if direto:
+        infinitivo = {"faz":"fazer", "resolve":"resolver", "realiza":"realizar", "lê":"ler",
+                      "escreve":"escrever", "soma":"somar", "subtrai":"subtrair", "conta":"contar"}
+        texto = f"{direto[1]} já consegue {infinitivo[direto[2].lower()]} {direto[3]}"
+    relato = re.fullmatch(
+        rf"(?:(?:hoje|agora)[, ]+)?(?:{sujeito}) j[aá] "
+        r"(?:consegue|coneugue|conseguiu|sabe) "
+        r"((?:realizar|resolver|fazer|efetuar|calcular|ler|escrever|reconhecer|identificar|"
+        r"contar|somar|subtrair|multiplicar|dividir|comparar|ordenar|separar|associar|"
+        r"participar|organizar|copiar|interpretar|formar|desenhar|pedir|explicar)"
+        r"(?: [\wÀ-ÿ +×÷'’/–-]+)?)",
+        texto, re.I,
+    )
+    if not relato or re.search(
+        r"\b(?:mas|porém|porem|ainda|só|apenas|n[aã]o|como|agora|preciso|quero|pode|"
+        r"sugira|crie|monte|faça|me ajude|qual|quando|pr[oó]ximo|ser[aá]|dificuldade)\b",
+        relato[1], re.I,
+    ):
+        return None
+    habilidade = relato[1][0].lower() + relato[1][1:]
+    if not re.search(
+        r"\b(?:ler|escrever|contar|somar|subtrair|multiplicar|dividir|adi[çc]|subtra|somas?|"
+        r"divis|multiplica|matem[aá]tica|contas?|fra[çc]|n[uú]mero|letras?|s[ií]laba|palavra|"
+        r"frase|texto|leitura|escrita|vogais|alfabeto|tarefa|atividade|colegas?|turnos?|"
+        r"ajuda|instru[çc]|materia(?:l|is)|cores|formas|desenhar|rotina|grupo|aula)\w*\b",
+        habilidade, re.I,
+    ):
+        return None
+    return habilidade
+
+
+def _meta_da_habilidade(metas, habilidade):
+    from api.routes.dashboard_aluno import _normalizar_texto_busca
+
+    def nucleo(texto):
+        texto = " ".join(_normalizar_texto_busca(texto).split())
+        texto = re.split(r"\b(?:com apoio|sem apoio|com ajuda|sem ajuda|sozinho|sozinha|com uma pista)\b", texto)[0]
+        return re.sub(r"^(?:realizar|resolver|fazer|efetuar) ", "", texto.strip())
+
+    foco = nucleo(habilidade)
+    candidatas = [m for m in metas if m.get("titulo") and nucleo(m["titulo"]) == foco]
+    if len(candidatas) == 1 and candidatas[0].get("status") != "atingida":
+        return candidatas[0]
+    return None
+
+
+def _pergunta_meta(titulo):
+    apoio = re.search(r"\bcom apoio\s+(.+)$", titulo, re.I)
+    if apoio:
+        recurso = apoio[1].strip(" .").replace("/", " ou ")
+        opcoes = [f"Atingida com apoio {recurso}", "Atingida sem apoio"]
+    else:
+        opcoes = ["Meta atingida"]
+    return {
+        "titulo": titulo,
+        "pergunta": f"Como você quer registrar o avanço na meta **{titulo}**?",
+        "opcoes": [*opcoes, "Ainda em progresso"],
+    }
+
+
+def _decisao_meta(texto):
+    from api.routes.dashboard_aluno import _normalizar_texto_busca
+    if "?" in texto:
+        return None
+    frase = " ".join(_normalizar_texto_busca(texto).split())
+    if frase in {"pular", "deixar como esta", "manter como esta"}:
+        return "pular"
+    if frase in {"ainda em progresso", "em progresso", "ainda nao", "esta em progresso"}:
+        return "em_progresso"
+    if re.fullmatch(
+        r"(?:(?:ele|ela) )?(?:(?:ja )?(?:fez|conseguiu|realizou|resolveu) )?"
+        r"(?:sozinh[oa]|sem (?:apoio|ajuda)|com apoio (?:visual|tatil|visual ou tatil))", frase
+    ):
+        return "atingida"
+    if frase in {"meta atingida", "atingida sem apoio"} or frase.startswith("atingida com apoio "):
+        return "atingida"
+    return None
 
 
 _CUMPRIMENTO = re.compile(
@@ -805,6 +897,98 @@ async def post_chat(
             )
         return []
 
+    if not (anexos_recebidos or payload.template_id or payload.modo_adaptacao
+            or payload.gerar_arquivo_atividade or pedido_pendente or revisao_pei_pendente
+            or payload.modo_revisao_pei):
+        correcao = bool(re.fullmatch(
+            r"(?:(?:mas|só que|so que)[, ]+)?(?:ele|ela|o aluno|a aluna) j[aá] "
+            r"(?:consegue|sabe|faz)(?: (?:fazer )?isso)?[.! ]*",
+            " ".join(msg_segura.split()), re.I,
+        ))
+        origem = msg_segura
+        if correcao:
+            try:
+                historico = await _carregar_historico()
+            except Exception:
+                historico = []
+            # Não confundir uma sugestão anterior da IA com evidência sobre o aluno.
+            origem = next((m.get("conteudo", "") for m in reversed(historico)
+                           if m.get("role") == "user"), "")
+            if (sanitizar_dados_sensiveis(origem)[1] or limite_pedagogico(origem)
+                    or detectar_prompt_injection(origem)[0]):
+                origem = ""
+        habilidade = _habilidade_relatada(origem, aluno.nome_aluno)
+        metas = getattr(aluno, "metas_bimestre", None) or []
+        alvo = None
+        pergunta_meta = None
+        decisao = _decisao_meta(msg_segura)
+        resposta_pendente = False
+        if decisao and cid:
+            try:
+                anteriores = await _carregar_historico()
+            except Exception as exc:
+                raise HTTPException(503, "Não foi possível verificar a meta da conversa.") from exc
+            ultima = anteriores[-1] if anteriores else {}
+            anterior = ultima.get("conteudo", "") if ultima.get("role") == "assistant" else ""
+            resposta_pendente = "Como você quer registrar o avanço na meta **" in anterior
+            if resposta_pendente and decisao != "pular":
+                candidatas = [m for m in metas if m.get("titulo")
+                              and anterior.endswith(_pergunta_meta(m["titulo"])["pergunta"])]
+                if len(candidatas) == 1 and candidatas[0].get("status") != "atingida":
+                    alvo = candidatas[0].get("id")
+                    metas = [{**m, "status": decisao} if m is candidatas[0] else m for m in metas]
+        if metas and re.fullmatch(
+            r"(?:a )?meta\s*\d+\s+(?:(?:foi|est[áa])\s+)?(?:atingida|conclu[ií]da|completa)"
+            r"(?:[.! ]*|[.] (?:ele|ela) j[áa] consegue [^?.!]+[.!]?)", msg_segura, re.I,
+        ):
+            from api.routes.dashboard_aluno import aplicar_feedback_meta_concluida
+            metas, alvo = aplicar_feedback_meta_concluida(metas, msg_segura)
+        if habilidade or correcao or alvo or resposta_pendente:
+            nome = next(iter(aluno.nome_aluno.split()), "O estudante")
+            if nome.casefold() not in origem.casefold().split():
+                nome = "Ela" if re.search(r"\b(ela|a aluna|a estudante)\b", origem, re.I) else "O estudante"
+            if alvo:
+                titulo = next(m["titulo"] for m in metas if m.get("id") == alvo)
+                if not payload.persistido_pelo_gateway:
+                    from db_client import atualizar_descricao_aluno
+                    try:
+                        await atualizar_descricao_aluno(id_aluno, metas_bimestre=metas, token=token_jwt)
+                    except Exception as exc:
+                        raise HTTPException(503, "Não foi possível confirmar a atualização da meta.") from exc
+                status_meta = "em progresso" if decisao == "em_progresso" else "atingida"
+                resposta = f"Marquei **{titulo}** como {status_meta} no acompanhamento do bimestre."
+            elif resposta_pendente:
+                resposta = "Mantive a meta como está." if decisao == "pular" else "A meta mudou desde a pergunta. Confira o painel antes de atualizar."
+            elif correcao and habilidade:
+                resposta = (
+                    f"Você já tinha me dito que {nome.lower() if nome in ('Ela', 'O estudante') else nome} consegue {habilidade}. "
+                    "Desculpe, eu deveria ter partido dessa informação."
+                )
+            elif correcao:
+                resposta = "Entendi, essa parte já está ao alcance do estudante. Obrigado por esclarecer."
+            else:
+                resposta = (
+                    f"Que bom! {nome} já consegue {habilidade}. "
+                    "Vale destacar essa conquista no PEI, entre as habilidades já observadas."
+                )
+            if habilidade and not alvo and not resposta_pendente:
+                candidata = _meta_da_habilidade(metas, habilidade)
+                if candidata:
+                    pergunta_meta = _pergunta_meta(candidata["titulo"])
+                    resposta = f"Entendi. {nome} já consegue {habilidade}.\n\n" + pergunta_meta["pergunta"]
+            background_tasks.add_task(
+                _executar_pos_processamento_chat_bg,
+                id_aluno=id_aluno, conversa_id=conversa_id, aluno=aluno,
+                msg_segura=msg_segura, resposta_ia=resposta, titulo_resumo=(habilidade or "Observação do professor")[:40],
+                historico_conversa="", anexos_recebidos=[], anexos_resposta=[],
+                persistido_pelo_gateway=bool(payload.persistido_pelo_gateway),
+                deve_atualizar_memoria=False, indexar_relato_vetor=bool(habilidade and not correcao), token_jwt=token_jwt,
+            )
+            return ChatResponse(
+                resposta=resposta, conversa_id=conversa_id,
+                metas_bimestre=metas if alvo else None, pergunta_meta=pergunta_meta,
+            )
+
     async def _carregar_docs():
         # Documentos de referência são úteis em qualquer turno, não só no
         # primeiro: o professor frequentemente continua a conversa pedindo
@@ -906,10 +1090,17 @@ async def post_chat(
         lista_discs = disciplinas_pei_vetor or list(getattr(aluno, "disciplinas_concluidas", []))
         blocos_contexto_aluno.append(f"PEIs CONCLUÍDOS DO ESTUDANTE: {', '.join(lista_discs)}")
     if trechos_vetoriais:
-        linhas_vec = [
-            f"- [{t.get('origem', 'vetor')} | {t.get('disciplina') or 'Geral'} | sim={t.get('similaridade', 0)}]: {t.get('texto', '')}"
-            for t in trechos_vetoriais
-        ]
+        # A similaridade seleciona os trechos; a data organiza os registros recuperados.
+        linhas_vec = []
+        for trecho in sorted(trechos_vetoriais, key=lambda t: t.get("registrado_em") or "", reverse=True):
+            texto, _ = sanitizar_dados_sensiveis(trecho.get("texto") or "")
+            if not texto or detectar_prompt_injection(texto)[0]:
+                continue
+            data = (trecho.get("registrado_em") or "")[:10] or "sem data"
+            linhas_vec.append(
+                f"- [registro: {data} | {trecho.get('origem', 'vetor')} | "
+                f"{trecho.get('disciplina') or 'Geral'}]: {texto}"
+            )
         blocos_contexto_aluno.append("TRECHOS RECUPERADOS DO BANCO VETORIAL (pgvector) DO ALUNO:\n" + "\n".join(linhas_vec))
     bloco_documentos = _montar_bloco_documentos_referencia(fontes_docs)
     if bloco_documentos:
@@ -967,7 +1158,6 @@ async def post_chat(
             )
             from schemas import PeiRespostaItem
 
-            _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
             componente_rev = (
                 revisao_pei_pendente.get("componente") or "Componente não informado"
             )
@@ -1008,7 +1198,8 @@ async def post_chat(
                 periodo_bimestre=bimestre_rev,
                 respostas_gerais=respostas_gerais_int,
             )
-            docx_bytes = montar_docx_pei(
+            docx_bytes = await asyncio.to_thread(
+                montar_docx_pei,
                 nome_aluno=nome_aluno_limpo,
                 respostas_gerais=respostas_gerais_int,
                 nome_professor_regente=prof_nome,
@@ -1024,7 +1215,7 @@ async def post_chat(
             )
             novo_pei_id = str(uuid.uuid4())
             nome_seg = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in nome_aluno_limpo).strip("_") or f"aluno_{id_aluno}"
-            arq_nome = f"PEI_{nome_seg}_{bimestre_rev}Bim_2026.docx"
+            arq_nome = f"PEI_{nome_seg}_{bimestre_rev}Bim_{datetime.now(timezone(timedelta(hours=-3))).year}.docx"
             docx_b64 = base64.b64encode(docx_bytes).decode("ascii")
             try:
                 await salvar_pei_arquivo_db(
@@ -1033,14 +1224,19 @@ async def post_chat(
                     arquivo_nome=arq_nome,
                     documento_docx_base64=docx_b64,
                     componente_curricular=componente_rev,
+                    periodo_bimestre=bimestre_rev,
                     perfil_ia=perfil_sint,
                     indicadores_desenvolvimento=inds_raw,
                     metas_bimestre=metas_raw,
                     validade_dias=60,
                     token=token_jwt,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Não foi possível confirmar o salvamento do PEI. Confira o histórico antes de tentar novamente.",
+                ) from exc
+            _PEDIDOS_REVISAO_PEI_PENDENTES.pop(chave_pendente, None)
 
             resp_ok = (
                 f"Pronto! Gerei e salvei o **novo PEI atualizado de {nome_aluno_limpo}** ({componente_rev}) "
@@ -1117,16 +1313,20 @@ async def post_chat(
         pei_anterior_txt = ""
         componente_pei = ""
         componente_pendente = ""
+        periodo_revisao = 1
         if isinstance(revisao_pei_pendente, dict):
+            periodo_revisao = revisao_pei_pendente.get("bimestre") or 1
             pei_anterior_txt = revisao_pei_pendente.get("pei_anterior") or ""
             componente_pendente = str(revisao_pei_pendente.get("componente") or "")
         else:
             try:
                 peis_lista = await listar_peis_aluno_db(id_aluno, token=token_jwt)
                 if peis_lista:
+                    periodo_revisao = peis_lista[0].get("bimestre") or 1
+                    componente_pei = peis_lista[0].get("disciplina") or ""
                     det = await obter_pei_detalhe_db(id_aluno, peis_lista[0]["pei_id"], token=token_jwt)
                     pei_anterior_txt = str(det.get("documento_gerado") or "")
-                    componente_pei = str(det.get("componente_curricular") or "")
+                    componente_pei = str(det.get("componente_curricular") or componente_pei)
             except Exception:
                 pei_anterior_txt = ""
 
@@ -1211,7 +1411,7 @@ async def post_chat(
             "pei_anterior": pei_anterior_txt,
             "componente": componente_rev,
             "ano_escolar": ano_turma,
-            "bimestre": 1,
+            "bimestre": periodo_revisao,
         }
         if not payload.persistido_pelo_gateway:
             try:
@@ -1422,7 +1622,9 @@ async def post_chat(
             )
 
         nome_seguro = "".join(c if c.isalnum() else "_" for c in nome_aluno_limpo).strip("_") or f"aluno_{id_aluno}"
-        arquivo_nome_gerado = f"PEI_{nome_seguro}_2026.docx"
+        data_pei = str(peis_existentes[0].get("data") or "")
+        sufixo = "_" + data_pei[:4] if data_pei[:4].isdigit() else ""
+        arquivo_nome_gerado = f"PEI_{nome_seguro}{sufixo}.docx"
         docx_b64_gerado = base64.b64encode(docx_pei_bytes).decode("ascii")
         download_url_gerado = f"/alunos/{id_aluno}/pei/{pei_id_alvo}/docx"
         anexos_resposta.append(
@@ -1453,6 +1655,13 @@ async def post_chat(
         else:
             sistema_chat = PROMPT_SISTEMA_METAMORPHIA + _orientar_conversa(
                 mensagem_base, eh_conversa_em_andamento, bool(fontes_docs)
+            )
+            sistema_chat += (
+                "\nConsidere primeiro o relato atual do docente. A data do registro não prova quando "
+                "ocorreu a observação. Em caso de divergência, distinga os contextos, não deduza "
+                "regressão ou progresso. Uma meta do PEI não é uma habilidade observada. "
+                "Não repita uma estratégia relatada como ineficaz. Explique o ajuste e o sinal "
+                "que o docente pode observar. Respeite o tempo, a turma e os materiais disponíveis."
             )
         async def responder(instrucoes: str) -> str:
             return await gerar_resposta_async(

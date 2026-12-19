@@ -323,3 +323,11 @@ def test_cliente_chroma_inicializa_uma_vez_por_diretorio(tmp_path, monkeypatch):
     assert len(aberturas) == 1
     assert all(c is clientes[0] for c in clientes)
     assert chroma_client.obter_cliente_chroma(str(tmp_path/"outro")) is not clientes[0]
+
+
+def test_meta_nao_muda_por_pergunta_negacao_ou_conquista_sem_relacao():
+    metas = [{"id":"m1", "titulo":"Ler frases curtas", "status":"em_progresso"}]
+    for frase in ("A meta 1 está completa?", "Ele não atingiu a meta 1.",
+                  "Ele já faz sozinho a contagem de blocos.", "A meta 1 está quase completa."):
+        novas, alvo = aplicar_feedback_meta_concluida(metas, frase)
+        assert alvo is None and novas == metas, frase

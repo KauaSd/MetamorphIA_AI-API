@@ -699,16 +699,18 @@ def aplicar_feedback_meta_concluida(
 ) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Marca como "atingida" a meta à qual o professor se refere, sem tocar nas demais.
 
-    A identificação segue três níveis: referência explícita ("meta 2"), termos do
-    título presentes na mensagem/conversa recente e, por último, o caso em que
-    existe apenas uma meta em progresso. Negativas ("ainda não está completo")
-    nunca marcam a meta.
+    Exige referência explícita ou associação inequívoca ao relato do professor.
     """
     novas = [dict(m) for m in (metas or []) if isinstance(m, dict)]
     if not novas:
         return novas, None
 
     msg_norm = _normalizar_texto_busca(mensagem)
+    if "?" in mensagem or re.search(
+        r"\b(?:nao|nunca|quase|talvez|ainda falta|sera que|como|quando|se|falta|incomplet[ao])\b",
+        msg_norm,
+    ):
+        return novas, None
     if not msg_norm.strip():
         return novas, None
     if any(_normalizar_texto_busca(neg) in msg_norm for neg in _NEGACOES_META_CONCLUIDA):
@@ -744,17 +746,13 @@ def aplicar_feedback_meta_concluida(
         if score > melhor_score:
             melhor_score = score
             melhor_id = str(meta.get("id"))
+        elif score == melhor_score:
+            melhor_id = None
     if melhor_id and melhor_score >= 2:
         for meta in novas:
             if str(meta.get("id")) == melhor_id:
                 meta["status"] = "atingida"
                 return novas, melhor_id
-
-    # 3) Feedback genérico quando há somente uma meta em progresso.
-    em_progresso = [m for m in novas if str(m.get("status")) == "em_progresso"]
-    if len(em_progresso) == 1:
-        em_progresso[0]["status"] = "atingida"
-        return novas, str(em_progresso[0].get("id"))
 
     return novas, None
 
